@@ -1,5 +1,16 @@
 # Changelog
 
+## [7.0.0](https://github.com/nolway/zod-paginate-drizzle/compare/v6.1.0...v7.0.0) (2026-12-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* add `where` base conditions and reject .where() inside buildQuery
+
+### Features
+
+* add `where` base conditions and reject .where() inside buildQuery ([664a9e6](https://github.com/nolway/zod-paginate-drizzle/commit/664a9e64832339ad4d1df1a9185377bece54700d))
+
 ## [6.1.0](https://github.com/nolway/zod-paginate-drizzle/compare/v6.0.0...v6.1.0) (2026-06-23)
 
 
