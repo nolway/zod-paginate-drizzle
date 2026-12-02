@@ -121,9 +121,27 @@ export interface DrizzleRelation<
    */
   limit?: number;
   /**
+   * Base condition that always applies to the relation query (visibility,
+   * soft-delete, tenant scoping…).
+   *
+   * It is ANDed with the relation-prefixed client filters and with the
+   * parent scope (`foreignKey IN (…)`) added during `execute()`.
+   *
+   * @example
+   * ```ts
+   * where: isNull(posts.deletedAt)
+   * ```
+   */
+  where?: SQL;
+  /**
    * Factory that builds the base query for this relation.
    * Receives the computed select shape (column subset) and must return
    * a Drizzle auto-query (same contract as the main `buildQuery`).
+   *
+   * **Do not call `.where()` inside `buildQuery`**: the library calls
+   * `.where()` on the returned query and Drizzle replaces the previous
+   * WHERE. Use the `where` option instead: an error is thrown when the
+   * returned query already has a WHERE clause.
    *
    * Uses method syntax to enable TypeScript bivariance — this allows
    * implementations to use their dialect-specific column types
@@ -193,8 +211,18 @@ export interface AnyDrizzleRelation {
    */
   limit?: number;
   /**
+   * Base condition that always applies to the relation query. ANDed with
+   * the relation client filters and the parent scope.
+   */
+  where?: SQL;
+  /**
    * Factory that builds the base query for this relation.
    * Receives the computed select shape and must return a Drizzle auto-query.
+   *
+   * **Do not call `.where()` inside `buildQuery`**: the library calls
+   * `.where()` on the returned query and Drizzle replaces the previous
+   * WHERE. Use the `where` option instead: an error is thrown when the
+   * returned query already has a WHERE clause.
    */
   buildQuery(selectShape: DrizzleSelectShape<DrizzleSqlColumn>): DrizzleAutoQuery;
 }
@@ -235,6 +263,9 @@ export function defineRelation<
   mode: 'one';
   orderBy?: SQL[];
   limit?: number;
+  /** Base condition ANDed with the relation filters and parent scope. */
+  where?: SQL;
+  /** Must not call `.where()` (throws): use `where` instead. */
   buildQuery: (selectShape: DrizzleSelectShape<NoInfer<TFieldColumn>>) => DrizzleAutoQuery;
 }): AnyDrizzleRelation & { relationName: TName; fields: TRelFields; mode: 'one' };
 
@@ -250,6 +281,9 @@ export function defineRelation<
   mode?: 'many';
   orderBy?: SQL[];
   limit?: number;
+  /** Base condition ANDed with the relation filters and parent scope. */
+  where?: SQL;
+  /** Must not call `.where()` (throws): use `where` instead. */
   buildQuery: (selectShape: DrizzleSelectShape<NoInfer<TFieldColumn>>) => DrizzleAutoQuery;
 }): AnyDrizzleRelation & { relationName: TName; fields: TRelFields; mode: 'many' };
 
@@ -265,6 +299,7 @@ export function defineRelation<
   mode?: RelationMode;
   orderBy?: SQL[];
   limit?: number;
+  where?: SQL;
   buildQuery: (selectShape: DrizzleSelectShape<NoInfer<TFieldColumn>>) => DrizzleAutoQuery;
 }): AnyDrizzleRelation & { relationName: TName; fields: TRelFields; mode: RelationMode } {
   // The input is structurally compatible — AnyDrizzleRelation.buildQuery uses
@@ -527,8 +562,16 @@ export interface ApplyDrizzlePaginationOnQueryConfig<
   TColumn extends DrizzleSqlColumn,
 > {
   dialect: DrizzleDialect;
+  /**
+   * **Do not call `.where()` inside `buildQuery`**: the library calls
+   * `.where()` on the returned query and Drizzle replaces the previous
+   * WHERE. Use the `where` option instead: an error is thrown when the
+   * returned query already has a WHERE clause.
+   */
   buildQuery: (selectShape: DrizzleSelectShape<TColumn>) => DrizzleAutoQuery;
   fields: DrizzleFieldMap<TSchema, TColumn>;
+  /** Base condition always ANDed with the client filters / cursor condition. */
+  where?: SQL;
   strictFieldMapping?: boolean;
   selectAlias?: (fieldPath: string) => string;
   operators?: DrizzleSqlOperatorSet;
@@ -541,6 +584,65 @@ function andSql(...expressions: SQL[]): SQL {
   const result = drizzleAnd(...expressions);
   if (!result) throw new Error('Cannot build AND expression from an empty list');
   return result;
+}
+
+/**
+ * Combines a caller-provided base condition with a library-generated one.
+ *
+ * Drizzle's `.where()` replaces any previous WHERE, so every `.where()` call
+ * made by this library must go through this helper to keep the base
+ * condition. Returns `undefined` when neither side exists, so callers can
+ * skip `.where()` entirely.
+ */
+function combineWhere(base: SQL | undefined, extra: SQL | undefined): SQL | undefined {
+  if (base && extra) return andSql(base, extra);
+  return base ?? extra;
+}
+
+/**
+ * Returns `true` when a Drizzle select builder already carries a WHERE clause.
+ *
+ * Drizzle exposes no public getter for the current WHERE, so this reads the
+ * `_.config.where` metadata set by the pg / mysql / sqlite select builders.
+ * It is only used to **detect** misuse (never to merge conditions): if
+ * Drizzle stops exposing it, detection is lost but query results are not
+ * affected. Values that are not Drizzle select builders are ignored.
+ */
+function hasPresetWhere(query: unknown): boolean {
+  if (typeof query !== 'object' || query === null || !('_' in query)) return false;
+  const meta = query._;
+  if (typeof meta !== 'object' || meta === null || !('config' in meta)) return false;
+  const config = meta.config;
+  if (typeof config !== 'object' || config === null || !('where' in config)) return false;
+  return config.where !== undefined;
+}
+
+/**
+ * Calls `owner.buildQuery` and switches the result to dynamic mode, throwing
+ * when the returned query already has a WHERE clause.
+ *
+ * The library calls `.where()` on the returned query and Drizzle's `.where()`
+ * replaces the previous condition, so a `.where()` inside `buildQuery` would
+ * be silently dropped. Base conditions must be passed through `where`.
+ *
+ * Takes the object owning `buildQuery` (config or relation) rather than the
+ * function itself and calls it as a method, so `this` stays bound to the
+ * owner for method-style factories (`buildQuery(select) { …this… }`).
+ */
+function buildDynamicQuery<TShape, TResult>(
+  owner: { buildQuery: (selectShape: TShape) => DrizzleAutoQuery<TResult> },
+  selectShape: TShape,
+  context: string,
+): DrizzleDynamicQuery<TResult> {
+  const query = owner.buildQuery(selectShape);
+  if (hasPresetWhere(query)) {
+    throw new Error(
+      `[zod-paginate-drizzle] buildQuery of the ${context} returned a query that already has a ` +
+        "WHERE clause. Drizzle's .where() replaces the previous condition, so it would be " +
+        'silently dropped. Remove .where() from buildQuery and use the `where` option instead.',
+    );
+  }
+  return query.$dynamic();
 }
 
 /**
@@ -890,10 +992,18 @@ export function applyDrizzlePaginationOnQuery<
   parsed: PaginationPayload<TSchema>,
   config: {
     dialect: DrizzleDialect;
+    /**
+     * **Do not call `.where()` inside `buildQuery`**: the library calls
+     * `.where()` on the returned query and Drizzle replaces the previous
+     * WHERE. Use the `where` option instead: an error is thrown when the
+     * returned query already has a WHERE clause.
+     */
     buildQuery: (
       selectShape: DrizzleSelectShape<NoInfer<TColumn>>,
     ) => DrizzleAutoQuery<InferFieldsData<NoInfer<TFields>>[]>;
     fields: TFields & DrizzleFieldMap<TSchema, TColumn>;
+    /** Base condition always ANDed with the client filters / cursor condition. */
+    where?: SQL;
     strictFieldMapping?: boolean;
     selectAlias?: (fieldPath: string) => string;
     operators?: DrizzleSqlOperatorSet;
@@ -911,10 +1021,11 @@ export function applyDrizzlePaginationOnQuery<
     strictFieldMapping: config.strictFieldMapping,
   });
 
-  let query = config.buildQuery(clauses.select).$dynamic();
+  let query = buildDynamicQuery(config, clauses.select, 'main query');
 
-  if (clauses.where) {
-    query = query.where(clauses.where);
+  const where = combineWhere(config.where, clauses.where);
+  if (where) {
+    query = query.where(where);
   }
 
   if (clauses.orderBy && clauses.orderBy.length > 0) {
@@ -1062,23 +1173,28 @@ function rewriteWhereNodeWithoutRelations(
 /**
  * Executes a `COUNT(*)` query using the provided `buildQuery` factory.
  *
+ * `where` must be the **final** condition (base condition included), so the
+ * count matches the rows returned by the main query.
+ *
  * Works around the type mismatch between `TColumn`-typed `buildQuery` and
  * the `SQL` type of `sql\`count(*)\`` by leveraging the fact that Drizzle's
  * runtime `select()` accepts any column-like value.
+ *
+ * Not `async` on purpose: the query is built synchronously so a `buildQuery`
+ * misuse throws immediately instead of producing a rejected promise that runs
+ * concurrently with the main query.
  */
-async function executeCountQuery<TColumn extends DrizzleSqlColumn>(
-  buildQuery: (selectShape: DrizzleSelectShape<TColumn>) => DrizzleAutoQuery,
+function executeCountQuery<TColumn extends DrizzleSqlColumn>(
+  owner: { buildQuery: (selectShape: DrizzleSelectShape<TColumn>) => DrizzleAutoQuery },
   where: SQL | undefined,
-): Promise<number> {
+): PromiseLike<number> {
   const countSelect = { count: sql<number>`count(*)` };
   // @ts-expect-error - Drizzle accepts SQL in select shape at runtime
-  let countQuery = buildQuery(countSelect).$dynamic();
+  let countQuery = buildDynamicQuery(owner, countSelect, 'count query');
   if (where) {
     countQuery = countQuery.where(where);
   }
-  const countRows: Record<string, unknown>[] = await countQuery;
-  const rawCount = countRows[0]?.count;
-  return Number(rawCount ?? 0);
+  return countQuery.then((countRows) => Number(countRows[0]?.count ?? 0));
 }
 
 /**
@@ -1219,13 +1335,10 @@ function buildSingleRelationQuery(
   }
 
   // ── Build query ─────────────────────────────────────────────────
-  let query = relation.buildQuery(selectShape).$dynamic();
+  let query = buildDynamicQuery(relation, selectShape, `relation "${relation.relationName}"`);
 
-  // Combine relation-level filters with parent-scope IN clause.
-  const combinedWhere =
-    relationWhere && parentScope
-      ? andSql(relationWhere, parentScope)
-      : (relationWhere ?? parentScope);
+  // Base condition AND relation-level filters AND parent-scope IN clause.
+  const combinedWhere = combineWhere(relation.where, combineWhere(relationWhere, parentScope));
 
   if (combinedWhere) {
     query = query.where(combinedWhere);
@@ -1284,10 +1397,15 @@ function buildSelectOnlyRelationQuery(
     }
   }
 
-  let relationQuery: DrizzleDynamicQuery = relation.buildQuery(selectShape).$dynamic();
+  let relationQuery: DrizzleDynamicQuery = buildDynamicQuery(
+    relation,
+    selectShape,
+    `relation "${relation.relationName}"`,
+  );
 
-  if (parentScope) {
-    relationQuery = relationQuery.where(parentScope);
+  const where = combineWhere(relation.where, parentScope);
+  if (where) {
+    relationQuery = relationQuery.where(where);
   }
 
   // Apply static relation orderBy.
@@ -1317,6 +1435,11 @@ export interface GeneratePaginationQueryConfig<
   /**
    * Factory that receives the generated select shape and must return a Drizzle
    * query builder (e.g. `db.select(select).from(table)`).
+   *
+   * **Do not call `.where()` inside `buildQuery`**: the library calls
+   * `.where()` on the returned query and Drizzle replaces the previous
+   * WHERE. Use the `where` option instead: an error is thrown when the
+   * returned query already has a WHERE clause.
    */
   buildQuery: (
     selectShape: DrizzleSelectShape<NoInfer<TColumn>>,
@@ -1326,6 +1449,15 @@ export interface GeneratePaginationQueryConfig<
    * Drizzle column references.
    */
   fields: TFields & DrizzleFieldMap<TSchema, TColumn>;
+  /**
+   * Base condition that always applies to the main query **and** the count
+   * query (visibility, soft-delete, tenant scoping…). ANDed with the client
+   * filters and the cursor condition.
+   *
+   * Not included in the returned `clauses.where`, which only reflects the
+   * condition derived from the parsed pagination.
+   */
+  where?: SQL;
   /** Relations to fetch as separate queries and assemble into parent rows. */
   relations?: TRelations;
   /**
@@ -1498,10 +1630,13 @@ export function generatePaginationQuery<
     }
   }
 
-  let query: DrizzleDynamicQuery = config.buildQuery(clauses.select).$dynamic();
+  let query: DrizzleDynamicQuery = buildDynamicQuery(config, clauses.select, 'main query');
 
-  if (clauses.where) {
-    query = query.where(clauses.where);
+  // Final condition for both the main and the count query.
+  const mainWhere = combineWhere(config.where, clauses.where);
+
+  if (mainWhere) {
+    query = query.where(mainWhere);
   }
   if (clauses.orderBy && clauses.orderBy.length > 0) {
     query = query.orderBy(...clauses.orderBy);
@@ -1534,9 +1669,7 @@ export function generatePaginationQuery<
   const execute = async (): Promise<ExecuteResult> => {
     // Start count query early so it runs in parallel with the main query.
     const countPromise: PromiseLike<number> =
-      parsed.type === 'LIMIT_OFFSET'
-        ? executeCountQuery(config.buildQuery, clauses.where)
-        : Promise.resolve(0);
+      parsed.type === 'LIMIT_OFFSET' ? executeCountQuery(config, mainWhere) : Promise.resolve(0);
 
     // Execute main query first to obtain parent IDs for relation scoping.
     const mainRows: Record<string, unknown>[] = await query;
@@ -1633,12 +1766,17 @@ export function generateSelectQuery<
 >(
   parsed: SelectQueryPayload<TSchema> & { responseType: 'one' },
   config: {
-    /** Factory that receives the generated select shape and must return a Drizzle query builder. */
+    /**
+     * Factory that receives the generated select shape and must return a Drizzle query builder.
+     * Must not call `.where()` (throws): use the `where` option instead.
+     */
     buildQuery: (
       selectShape: DrizzleSelectShape<NoInfer<TColumn>>,
     ) => DrizzleAutoQuery<InferFieldsData<NoInfer<TFields>>[]>;
     /** Map from allowed field paths to Drizzle column references. */
     fields: TFields & DrizzleFieldMap<TSchema, TColumn>;
+    /** Base condition always applied to the main query. */
+    where?: SQL;
     /** Relations to fetch as separate queries and assemble into parent rows. */
     relations?: TRelations;
     /** When `true` (default), throws if a requested field has no mapping in `fields`. */
@@ -1656,12 +1794,17 @@ export function generateSelectQuery<
 >(
   parsed: SelectQueryPayload<TSchema>,
   config: {
-    /** Factory that receives the generated select shape and must return a Drizzle query builder. */
+    /**
+     * Factory that receives the generated select shape and must return a Drizzle query builder.
+     * Must not call `.where()` (throws): use the `where` option instead.
+     */
     buildQuery: (
       selectShape: DrizzleSelectShape<NoInfer<TColumn>>,
     ) => DrizzleAutoQuery<InferFieldsData<NoInfer<TFields>>[]>;
     /** Map from allowed field paths to Drizzle column references. */
     fields: TFields & DrizzleFieldMap<TSchema, TColumn>;
+    /** Base condition always applied to the main query. */
+    where?: SQL;
     /** Relations to fetch as separate queries and assemble into parent rows. */
     relations?: TRelations;
     /** When `true` (default), throws if a requested field has no mapping in `fields`. */
@@ -1682,6 +1825,9 @@ export function generateSelectQuery<
     /**
      * Factory that receives the generated select shape and must return a Drizzle
      * query builder (e.g. `db.select(select).from(table)`).
+     *
+     * **Do not call `.where()` inside `buildQuery`** (an error is thrown): use
+     * the `where` option instead.
      */
     buildQuery: (
       selectShape: DrizzleSelectShape<NoInfer<TColumn>>,
@@ -1690,6 +1836,8 @@ export function generateSelectQuery<
      * Map from allowed field paths to Drizzle column references.
      */
     fields: TFields & DrizzleFieldMap<TSchema, TColumn>;
+    /** Base condition always applied to the main query. */
+    where?: SQL;
     /** Relations to fetch as separate queries and assemble into parent rows. */
     relations?: TRelations;
     /**
@@ -1737,7 +1885,11 @@ export function generateSelectQuery<
   }
   Object.assign(mainSelectShape, parentKeyFields);
 
-  let query: DrizzleDynamicQuery = config.buildQuery(mainSelectShape).$dynamic();
+  let query: DrizzleDynamicQuery = buildDynamicQuery(config, mainSelectShape, 'main query');
+
+  if (config.where) {
+    query = query.where(config.where);
+  }
 
   // When responseType is 'one', limit to a single row.
   if (parsed.responseType === 'one') {

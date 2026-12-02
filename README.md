@@ -13,6 +13,7 @@ This library is **not standalone** — it requires [`zod-paginate`](https://gith
 - Supports generated `select` aliases with collision handling
 - Includes reusable operator sets for PG and MySQL
 - **Relations**: fetch related data (one-to-many) as separate queries and assemble them into parent rows
+- **Base conditions**: declare `where` conditions (soft-delete, tenant scoping…) that are always ANDed with client filters, cursor, count and relation scoping
 - **Type-safe pagination metadata**: return type is narrowed to `LimitOffsetPaginationResponseMeta` or `CursorPaginationResponseMeta` based on the parsed pagination type
 
 ## Installation
@@ -155,11 +156,91 @@ const [mainRows, ...relationRows] = await Promise.all([
 const data = query.assemble(mainRows, relationRows);
 
 // Access raw clauses
-query.clauses.where;   // SQL | undefined
+query.clauses.where;   // SQL | undefined (client filters / cursor only, without the base `where`)
 query.clauses.orderBy; // SQL[]
 query.clauses.limit;   // number | undefined
 query.clauses.offset;  // number | undefined
 ```
+
+## Base conditions (`where`)
+
+> [!WARNING]
+> **Never call `.where()` inside `buildQuery`.** The library calls `.where()` on the query returned by `buildQuery` (client filters, cursor, count query, relation scoping…) and Drizzle's `.where()` **replaces** the previous WHERE instead of combining with it, so such a condition would be silently dropped. Since 7.0.0 the library **throws an error** when `buildQuery` returns a query that already has a WHERE clause. Use the `where` option instead.
+
+Use `where` to declare conditions that must **always** apply (visibility, soft-delete, tenant scoping…). It is available on the main config of `generatePaginationQuery`, `generateSelectQuery` and `applyDrizzlePaginationOnQuery`, and on every relation passed to `defineRelation()`.
+
+The library ANDs it with its own conditions everywhere it builds a WHERE:
+
+| Query | Final WHERE |
+|---|---|
+| Main query | `where AND client filters AND cursor condition` |
+| Count query (`LIMIT_OFFSET`) | same as the main query, so `totalItems` stays correct |
+| Relation query | `relation.where AND relation client filters (e.g. posts.title) AND foreignKey IN (parent ids)` |
+
+When a side is missing, the other one is used as is; when nothing applies, `.where()` is not called.
+
+Example: only list active users of the current tenant, with their non-deleted posts.
+
+```ts
+import { and, eq, isNull } from 'drizzle-orm';
+
+const { data, pagination } = await generatePaginationQuery(parsed, {
+  dialect: 'pg',
+  fields: { id: users.id, name: users.name },
+  buildQuery: (select) => db.select(select).from(users), // no .where() here
+  where: and(eq(users.tenantId, tenantId), isNull(users.deletedAt)),
+  relations: [
+    defineRelation({
+      relationName: 'posts',
+      fields: { id: posts.id, title: posts.title },
+      foreignKey: posts.authorId,
+      parentKey: users.id,
+      buildQuery: (select) => db.select(select).from(posts), // no .where() here
+      where: isNull(posts.deletedAt),
+    }),
+  ],
+}).execute();
+```
+
+SQL sent (with `select: ['id', 'name', 'posts.id', 'posts.title']` and a page containing two users):
+
+```sql
+-- main query
+select "id", "name", "id" from "users"
+where ("users"."tenant_id" = $1 and "users"."deleted_at" is null) limit $2
+
+-- count query
+select count(*) from "users"
+where ("users"."tenant_id" = $1 and "users"."deleted_at" is null)
+
+-- posts relation
+select "id", "title", "author_id" from "posts"
+where ("posts"."deleted_at" is null and "posts"."author_id" in ($1, $2))
+```
+
+`clauses.where` (returned by `generatePaginationQuery` / `applyDrizzlePaginationOnQuery`) only contains the condition derived from the parsed pagination; the base `where` is applied on the returned `query`, the count query and the relation queries.
+
+### Migrating from 6.x
+
+In 6.x a `.where()` inside `buildQuery` was silently dropped (always for relations, and for the main/count query as soon as a client filter or a cursor was applied). In 7.0.0 it throws:
+
+```
+[zod-paginate-drizzle] buildQuery of the relation "posts" returned a query that already has a WHERE clause. [...]
+```
+
+Move the condition from `buildQuery` to `where`, on the main config or on the relation:
+
+```diff
+ defineRelation({
+   relationName: 'posts',
+   // ...
+-  buildQuery: (select) => db.select(select).from(posts).where(isNull(posts.deletedAt)),
++  buildQuery: (select) => db.select(select).from(posts),
++  where: isNull(posts.deletedAt),
+ })
+```
+
+This applies to every `buildQuery`: `generatePaginationQuery`, `generateSelectQuery`, `applyDrizzlePaginationOnQuery` and relations. `.where(undefined)` (optional condition not set) is accepted. Detection relies on Drizzle's select builder metadata (pg / mysql / sqlite); joins and other builder methods in `buildQuery` are unaffected.
 
 ## Working with joins
 
@@ -213,8 +294,9 @@ const { pagination } = await query.execute();
 | Option | Type | Description |
 |---|---|---|
 | `dialect` | `'pg' \| 'mysql'` | Database dialect |
-| `buildQuery` | `(selectShape) => query` | Receives the generated select shape, returns a Drizzle query builder |
+| `buildQuery` | `(selectShape) => query` | Receives the generated select shape, returns a Drizzle query builder. Must not call `.where()` (throws), use `where` |
 | `fields` | `Record<string, Column>` | Map from allowed field paths to Drizzle columns |
+| `where` | `SQL` (optional) | Base condition ANDed with client filters / cursor on the main and count queries (see [Base conditions](#base-conditions-where)) |
 | `relations` | `DrizzleRelation[]` (optional) | Array of relations created with `defineRelation()` |
 | `strictFieldMapping` | `boolean` (default `true`) | Throw when a requested field has no mapping |
 | `selectAlias` | `(fieldPath: string) => string` | Custom alias generator (default: `a.b` → `a_b`) |
@@ -240,8 +322,9 @@ When `parsed.responseType` is `'one'`, the query is automatically limited to 1 r
 
 | Option | Type | Description |
 |---|---|---|
-| `buildQuery` | `(selectShape) => query` | Receives the generated select shape, returns a Drizzle query builder |
+| `buildQuery` | `(selectShape) => query` | Receives the generated select shape, returns a Drizzle query builder. Must not call `.where()` (throws), use `where` |
 | `fields` | `Record<string, Column>` | Map from allowed field paths to Drizzle columns |
+| `where` | `SQL` (optional) | Base condition applied to the main query (see [Base conditions](#base-conditions-where)) |
 | `relations` | `DrizzleRelation[]` (optional) | Array of relations created with `defineRelation()` |
 | `strictFieldMapping` | `boolean` (default `true`) | Throw when a requested field has no mapping |
 | `selectAlias` | `(fieldPath: string) => string` | Custom alias generator (default: `a.b` → `a_b`) |
@@ -268,10 +351,13 @@ const postsRelation = defineRelation({
   },
   foreignKey: posts.authorId,   // child FK column(s)
   parentKey: users.id,          // parent PK column(s)
+  where: isNull(posts.deletedAt), // optional base condition (.where() in buildQuery throws)
   buildQuery: (select) =>       // factory for child query
     db.select(select).from(posts),
 });
 ```
+
+The optional `where` is ANDed with the relation-prefixed client filters (e.g. `posts.title`) and with the parent scope (`foreignKey IN (…)`) added by `execute()`. See [Base conditions](#base-conditions-where).
 
 #### One-to-one relations (`mode: 'one'`)
 
