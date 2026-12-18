@@ -1,5 +1,16 @@
 # Changelog
 
+## [8.0.0](https://github.com/nolway/zod-paginate-drizzle/compare/v7.0.0...v8.0.0) (2026-12-18)
+
+
+### ⚠ BREAKING CHANGES
+
+* improve quering
+
+### Features
+
+* improve quering ([a54ec2f](https://github.com/nolway/zod-paginate-drizzle/commit/a54ec2f576888e1f76978ee0a63b600f2369c298))
+
 ## [7.0.0](https://github.com/nolway/zod-paginate-drizzle/compare/v6.1.0...v7.0.0) (2026-12-02)
 
 
