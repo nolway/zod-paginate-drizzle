@@ -1,5 +1,12 @@
 # Changelog
 
+## [8.0.1](https://github.com/nolway/zod-paginate-drizzle/compare/v8.0.0...v8.0.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* change rootDir ([8873e53](https://github.com/nolway/zod-paginate-drizzle/commit/8873e53f5890cb94320c38e4264e772b0937ff64))
+
 ## [8.0.0](https://github.com/nolway/zod-paginate-drizzle/compare/v7.0.0...v8.0.0) (2026-12-18)
 
 
