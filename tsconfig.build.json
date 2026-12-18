@@ -3,6 +3,11 @@
     "compilerOptions": {
         "declaration": true,
         "removeComments": false,
+        // Keeps the published layout flat (dist/main.js, matching package.json
+        // "main" / "types"): a file outside src now fails the build instead of
+        // silently moving everything to dist/src.
+        "rootDir": "src",
     },
-    "exclude": ["integration", "vitest.integration.config.ts", "**/*.test.ts", "**/*.test.*.ts", "dist"],
+    "include": ["src"],
+    "exclude": ["**/*.test.ts", "**/*.test.*.ts"],
 }
