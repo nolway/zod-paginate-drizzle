@@ -134,6 +134,12 @@ export interface DrizzleRelation<
    */
   where?: SQL;
   /**
+   * Columns always selected on the relation query, whatever the client
+   * selection, and kept in the assembled child rows. Declaring at least one
+   * makes the relation run even when the client selects none of its fields.
+   */
+  extraSelect?: Record<string, TColumn>;
+  /**
    * Factory that builds the base query for this relation.
    * Receives the computed select shape (column subset) and must return
    * a Drizzle auto-query (same contract as the main `buildQuery`).
@@ -147,7 +153,10 @@ export interface DrizzleRelation<
    * implementations to use their dialect-specific column types
    * (e.g. `PgColumn`, `MySqlColumn`) without type conflicts.
    */
-  buildQuery(selectShape: DrizzleSelectShape<TColumn>): DrizzleAutoQuery;
+  buildQuery(
+    selectShape: DrizzleSelectShape<TColumn>,
+    context: DrizzleBuildQueryContext,
+  ): DrizzleAutoQuery;
 }
 
 // ─── Relation type inference utilities ────────────────────────────────────
@@ -163,11 +172,14 @@ export type InferRelationName<TRel> = TRel extends { relationName: infer TName e
  * Extracts the `fields` record type from a `DrizzleRelation` and applies
  * `InferFieldsData` to produce the child-row data type.
  */
-export type InferRelationRow<TRel> = TRel extends {
+export type InferRelationRow<TRel> = (TRel extends {
   fields: infer TRelFields extends Record<string, unknown>;
 }
   ? InferFieldsData<TRelFields>
-  : Record<string, unknown>;
+  : Record<string, unknown>) &
+  (TRel extends { extraSelect: infer TRelExtra extends Record<string, unknown> }
+    ? InferExtraSelectData<TRelExtra>
+    : unknown);
 
 /**
  * Structural constraint for `DrizzleRelation` that is as strongly typed as
@@ -216,15 +228,25 @@ export interface AnyDrizzleRelation {
    */
   where?: SQL;
   /**
+   * Columns always selected on the relation query and kept in the child rows.
+   * Makes the relation run even when the client selects none of its fields.
+   */
+  extraSelect?: Record<string, DrizzleSqlColumn>;
+  /**
    * Factory that builds the base query for this relation.
    * Receives the computed select shape and must return a Drizzle auto-query.
+   * The second argument tells which query is being built (always
+   * `{ kind: 'relation' }` here).
    *
    * **Do not call `.where()` inside `buildQuery`**: the library calls
    * `.where()` on the returned query and Drizzle replaces the previous
    * WHERE. Use the `where` option instead: an error is thrown when the
    * returned query already has a WHERE clause.
    */
-  buildQuery(selectShape: DrizzleSelectShape<DrizzleSqlColumn>): DrizzleAutoQuery;
+  buildQuery(
+    selectShape: DrizzleSelectShape<DrizzleSqlColumn>,
+    context: DrizzleBuildQueryContext,
+  ): DrizzleAutoQuery;
 }
 
 /**
@@ -255,6 +277,7 @@ export function defineRelation<
   TFieldColumn extends DrizzleSqlColumn,
   const TName extends string,
   TRelFields extends Record<string, TFieldColumn>,
+  TRelExtra extends Record<string, DrizzleSqlColumn> = Record<never, never>,
 >(relation: {
   relationName: TName;
   fields: TRelFields & Record<string, TFieldColumn>;
@@ -265,14 +288,25 @@ export function defineRelation<
   limit?: number;
   /** Base condition ANDed with the relation filters and parent scope. */
   where?: SQL;
+  /** Columns always selected and kept in the child rows (forces the relation to run). */
+  extraSelect?: TRelExtra;
   /** Must not call `.where()` (throws): use `where` instead. */
-  buildQuery: (selectShape: DrizzleSelectShape<NoInfer<TFieldColumn>>) => DrizzleAutoQuery;
-}): AnyDrizzleRelation & { relationName: TName; fields: TRelFields; mode: 'one' };
+  buildQuery: (
+    selectShape: DrizzleSelectShape<NoInfer<TFieldColumn>>,
+    context: DrizzleBuildQueryContext,
+  ) => DrizzleAutoQuery;
+}): AnyDrizzleRelation & {
+  relationName: TName;
+  fields: TRelFields;
+  extraSelect: TRelExtra;
+  mode: 'one';
+};
 
 export function defineRelation<
   TFieldColumn extends DrizzleSqlColumn,
   const TName extends string,
   TRelFields extends Record<string, TFieldColumn>,
+  TRelExtra extends Record<string, DrizzleSqlColumn> = Record<never, never>,
 >(relation: {
   relationName: TName;
   fields: TRelFields & Record<string, TFieldColumn>;
@@ -283,14 +317,25 @@ export function defineRelation<
   limit?: number;
   /** Base condition ANDed with the relation filters and parent scope. */
   where?: SQL;
+  /** Columns always selected and kept in the child rows (forces the relation to run). */
+  extraSelect?: TRelExtra;
   /** Must not call `.where()` (throws): use `where` instead. */
-  buildQuery: (selectShape: DrizzleSelectShape<NoInfer<TFieldColumn>>) => DrizzleAutoQuery;
-}): AnyDrizzleRelation & { relationName: TName; fields: TRelFields; mode: 'many' };
+  buildQuery: (
+    selectShape: DrizzleSelectShape<NoInfer<TFieldColumn>>,
+    context: DrizzleBuildQueryContext,
+  ) => DrizzleAutoQuery;
+}): AnyDrizzleRelation & {
+  relationName: TName;
+  fields: TRelFields;
+  extraSelect: TRelExtra;
+  mode: 'many';
+};
 
 export function defineRelation<
   TFieldColumn extends DrizzleSqlColumn,
   const TName extends string,
   TRelFields extends Record<string, TFieldColumn>,
+  TRelExtra extends Record<string, DrizzleSqlColumn> = Record<never, never>,
 >(relation: {
   relationName: TName;
   fields: TRelFields & Record<string, TFieldColumn>;
@@ -300,8 +345,17 @@ export function defineRelation<
   orderBy?: SQL[];
   limit?: number;
   where?: SQL;
-  buildQuery: (selectShape: DrizzleSelectShape<NoInfer<TFieldColumn>>) => DrizzleAutoQuery;
-}): AnyDrizzleRelation & { relationName: TName; fields: TRelFields; mode: RelationMode } {
+  extraSelect?: TRelExtra;
+  buildQuery: (
+    selectShape: DrizzleSelectShape<NoInfer<TFieldColumn>>,
+    context: DrizzleBuildQueryContext,
+  ) => DrizzleAutoQuery;
+}): AnyDrizzleRelation & {
+  relationName: TName;
+  fields: TRelFields;
+  extraSelect: TRelExtra;
+  mode: RelationMode;
+} {
   // The input is structurally compatible — AnyDrizzleRelation.buildQuery uses
   // method syntax, so TypeScript's parameter bivariance allows assigning a
   // concrete `DrizzleSelectShape<TFieldColumn>` callback to the wider
@@ -309,8 +363,14 @@ export function defineRelation<
   const result: AnyDrizzleRelation & {
     relationName: TName;
     fields: TRelFields;
+    extraSelect: TRelExtra;
     mode: RelationMode;
-  } = { ...relation, mode: relation.mode ?? 'many' };
+  } = {
+    ...relation,
+    // @ts-expect-error -- `{}` is the runtime value of the default `Record<never, never>`
+    extraSelect: relation.extraSelect ?? {},
+    mode: relation.mode ?? 'many',
+  };
   return result;
 }
 
@@ -328,38 +388,45 @@ export type InferRelationMode<TRel> = TRel extends { mode: infer TMode extends R
  * fully typed.
  *
  * Relations with `mode: 'one'` produce `Row | null`; all others produce `Row[]`.
+ * Every key is optional: a relation the client selects nothing from (and that
+ * has no `extraSelect`) is not queried and its key is left out of the row.
  *
  * @example
  * ```ts
  * type Rels = [DrizzleRelation<Col, 'posts', { id: Col; title: Col }>];
  * type Data = InferRelationsData<Rels>;
- * //   ^? { posts: Partial<{ id: number; title: string | null }>[] }
+ * //   ^? { posts?: Partial<{ id: number; title: string | null }>[] }
  * ```
  */
 export type InferRelationsData<TRelations extends readonly AnyDrizzleRelation[]> =
   TRelations extends readonly [infer TFirst, ...infer TRest]
-    ? Record<
-        InferRelationName<TFirst>,
-        InferRelationMode<TFirst> extends 'one'
-          ? InferRelationRow<TFirst> | null
-          : InferRelationRow<TFirst>[]
+    ? Partial<
+        Record<
+          InferRelationName<TFirst>,
+          InferRelationMode<TFirst> extends 'one'
+            ? InferRelationRow<TFirst> | null
+            : InferRelationRow<TFirst>[]
+        >
       > &
         (TRest extends readonly AnyDrizzleRelation[] ? InferRelationsData<TRest> : unknown)
     : unknown;
 
 /**
- * The assembled row type: main fields intersected with all relation arrays.
+ * The assembled row type: main fields (optional, they depend on the client
+ * selection) intersected with the `extraSelect` columns (always present) and
+ * all relation arrays.
  *
  * @example
  * ```ts
  * type Row = InferAssembledRow<{ id: ColType; name: ColType }, Relations>;
- * //   ^? Partial<{ id: number; name: string | null }> & { posts: …[] }
+ * //   ^? Partial<{ id: number; name: string | null }> & { posts?: …[] }
  * ```
  */
 export type InferAssembledRow<
   TFields extends Record<string, unknown>,
   TRelations extends readonly AnyDrizzleRelation[],
-> = InferFieldsData<TFields> & InferRelationsData<TRelations>;
+  TExtra extends Record<string, unknown> = Record<never, never>,
+> = InferFieldsData<TFields> & InferExtraSelectData<TExtra> & InferRelationsData<TRelations>;
 
 /**
  * A single relation query result returned alongside the main query.
@@ -391,11 +458,21 @@ export interface DrizzlePaginationResult<
   TFields extends Record<string, unknown> = Record<string, unknown>,
   TRelations extends readonly AnyDrizzleRelation[] = readonly AnyDrizzleRelation[],
   TType extends PaginationType = PaginationType,
+  TExtra extends Record<string, unknown> = Record<never, never>,
 > {
   /** Ready-to-execute main query (with WHERE / ORDER / LIMIT / OFFSET applied). */
   query: DrizzleDynamicQuery;
-  /** Raw pagination clauses for advanced use-cases. */
+  /**
+   * Raw pagination clauses for advanced use-cases. They only reflect the
+   * parsed pagination (no base `where`, no base `orderBy`).
+   */
   clauses: DrizzlePaginationClauses<TColumn, SQL, SQL>;
+  /**
+   * Final condition of the main and count queries: base `where` AND client
+   * filters AND cursor condition. Reuse it for extra counts (facets…) that
+   * must match the listed rows. `undefined` when no condition applies.
+   */
+  finalWhere: SQL | undefined;
   /** Per-relation sub-queries. */
   relationQueries: DrizzleRelationQuery<DrizzleSqlColumn>[];
   /**
@@ -405,14 +482,14 @@ export interface DrizzlePaginationResult<
   assemble: (
     mainRows: Record<string, unknown>[],
     relationResults: Record<string, unknown>[][],
-  ) => InferAssembledRow<TFields, TRelations>[];
+  ) => InferAssembledRow<TFields, TRelations, TExtra>[];
   /**
    * Executes **all** queries (main + count + relations), assembles nested
    * objects and builds the pagination metadata in one call.
    *
    * @returns `{ data, pagination }` — ready to send as the HTTP response body.
    */
-  execute: () => Promise<DrizzlePaginationExecuteResult<TFields, TRelations, TType>>;
+  execute: () => Promise<DrizzlePaginationExecuteResult<TFields, TRelations, TType, TExtra>>;
 }
 
 /** Maps a `PaginationType` to its corresponding response metadata type. */
@@ -428,8 +505,9 @@ export interface DrizzlePaginationExecuteResult<
   TFields extends Record<string, unknown> = Record<string, unknown>,
   TRelations extends readonly AnyDrizzleRelation[] = readonly AnyDrizzleRelation[],
   TType extends PaginationType = PaginationType,
+  TExtra extends Record<string, unknown> = Record<never, never>,
 > {
-  data: InferAssembledRow<TFields, TRelations>[];
+  data: InferAssembledRow<TFields, TRelations, TExtra>[];
   pagination: InferPaginationResponseMeta<TType>;
 }
 
@@ -453,6 +531,7 @@ export interface DrizzleSelectWithRelationsResult<
   TFields extends Record<string, unknown> = Record<string, unknown>,
   TRelations extends readonly AnyDrizzleRelation[] = readonly AnyDrizzleRelation[],
   TResponseType extends SelectResponseType = 'many',
+  TExtra extends Record<string, unknown> = Record<never, never>,
 > {
   /** Ready-to-execute main query. */
   query: DrizzleDynamicQuery;
@@ -465,20 +544,106 @@ export interface DrizzleSelectWithRelationsResult<
   assemble: (
     mainRows: Record<string, unknown>[],
     relationResults: Record<string, unknown>[][],
-  ) => InferAssembledRow<TFields, TRelations>[];
+  ) => InferAssembledRow<TFields, TRelations, TExtra>[];
   /**
    * Executes **all** queries (main + relations), assembles nested objects
    * and returns `{ data }` (or `null` when `responseType` is `'one'` and no
-   * row is found).
+   * row is found). `extraSelect` columns are added to the row type.
    */
   execute: () => Promise<
     TResponseType extends 'one'
-      ? SelectResponse<TSchema, AllowedPath<TSchema>, 'one'> | null
-      : SelectResponse<TSchema, AllowedPath<TSchema>, TResponseType>
+      ? WithExtraSelect<SelectResponse<TSchema, AllowedPath<TSchema>, 'one'>, TExtra> | null
+      : WithExtraSelect<SelectResponse<TSchema, AllowedPath<TSchema>, TResponseType>, TExtra>
   >;
 }
 
+/**
+ * Adds the `extraSelect` columns to the rows of a `SelectResponse`. Leaves the
+ * response type untouched when there is no extra column.
+ */
+export type WithExtraSelect<
+  TResponse extends { data: unknown },
+  TExtra extends Record<string, unknown>,
+> = [keyof TExtra] extends [never]
+  ? TResponse
+  : {
+      data: TResponse['data'] extends readonly (infer TItem)[]
+        ? (TItem & InferExtraSelectData<TExtra>)[]
+        : TResponse['data'] & InferExtraSelectData<TExtra>;
+    };
+
 export type DrizzleSelectShape<TColumn> = Record<string, TColumn>;
+
+/**
+ * Which query a `buildQuery` call builds:
+ * - `'main'`: the main query (rows of the page / selection);
+ * - `'count'`: the `COUNT` query of a `LIMIT_OFFSET` pagination;
+ * - `'relation'`: a relation query.
+ */
+export type DrizzleQueryKind = 'main' | 'count' | 'relation';
+
+/**
+ * Second argument passed to every `buildQuery`. Lets a factory adapt the query
+ * to its use, e.g. skip a `GROUP BY` or optional joins for the count query.
+ */
+export interface DrizzleBuildQueryContext {
+  kind: DrizzleQueryKind;
+}
+
+/**
+ * Infers the data type of `extraSelect` columns. Unlike `InferFieldsData`,
+ * the keys are **not** optional: extra columns are selected on every query.
+ */
+export type InferExtraSelectData<TExtra extends Record<string, unknown>> = {
+  [K in keyof TExtra]: TExtra[K] extends Column
+    ? GetColumnData<TExtra[K]>
+    : TExtra[K] extends SQL.Aliased<infer TData>
+      ? TData
+      : TExtra[K] extends SQL<infer TData>
+        ? TData
+        : unknown;
+};
+
+/**
+ * Builds the condition of a filter-only field from the parsed condition.
+ *
+ * The library applies `condition.not` on the returned expression, so the
+ * resolver should only handle `condition.op` / `condition.value`. Returning
+ * `undefined` drops the filter (as if it was not sent).
+ */
+export type DrizzleFilterResolver<
+  TColumn = DrizzleSqlColumn,
+  TWhereExpr = SQL,
+  TOrderByExpr = SQL,
+> = (
+  condition: Condition,
+  context: { operators: DrizzleOperatorSet<TColumn, TWhereExpr, TOrderByExpr> },
+) => TWhereExpr | undefined;
+
+/**
+ * A field usable in client filters only (never selected nor sorted):
+ * - a column / SQL expression, converted with the regular operators;
+ * - a resolver building the condition itself (virtual fields, `EXISTS`…).
+ */
+export type DrizzleFilterField<TColumn = DrizzleSqlColumn, TWhereExpr = SQL, TOrderByExpr = SQL> =
+  | TColumn
+  | DrizzleFilterResolver<TColumn, TWhereExpr, TOrderByExpr>;
+
+/** Map of filter-only fields (see `DrizzleFilterField`). */
+export type DrizzleFilterFieldMap<
+  TColumn = DrizzleSqlColumn,
+  TWhereExpr = SQL,
+  TOrderByExpr = SQL,
+> = Record<string, DrizzleFilterField<TColumn, TWhereExpr, TOrderByExpr>>;
+
+/**
+ * How the `COUNT` query of a `LIMIT_OFFSET` pagination counts rows.
+ * `distinct`: counts distinct values of the column (`count(distinct col)`),
+ * for queries whose joins repeat a row.
+ */
+export interface DrizzleCountConfig {
+  distinct: DrizzleSqlColumn;
+}
 
 /**
  * Infers query-mode data types from a Drizzle fields map.
@@ -518,11 +683,14 @@ export interface BuildDrizzleClausesConfig<
   TColumn,
   TWhereExpr,
   TOrderByExpr,
+  TFilterColumn = TColumn,
 > {
   fields: DrizzleFieldMap<TSchema, TColumn>;
-  operators: DrizzleOperatorSet<TColumn, TWhereExpr, TOrderByExpr>;
+  operators: DrizzleOperatorSet<TColumn | TFilterColumn, TWhereExpr, TOrderByExpr>;
   selectAlias?: (fieldPath: string) => string;
   strictFieldMapping?: boolean;
+  /** Filter-only fields, checked before `fields` when converting filters. */
+  filterFields?: DrizzleFilterFieldMap<TFilterColumn, TWhereExpr, TOrderByExpr>;
 }
 
 export interface DrizzlePaginationClauses<TColumn, TWhereExpr, TOrderByExpr> {
@@ -568,10 +736,17 @@ export interface ApplyDrizzlePaginationOnQueryConfig<
    * WHERE. Use the `where` option instead: an error is thrown when the
    * returned query already has a WHERE clause.
    */
-  buildQuery: (selectShape: DrizzleSelectShape<TColumn>) => DrizzleAutoQuery;
+  buildQuery: (
+    selectShape: DrizzleSelectShape<TColumn>,
+    context: DrizzleBuildQueryContext,
+  ) => DrizzleAutoQuery;
   fields: DrizzleFieldMap<TSchema, TColumn>;
   /** Base condition always ANDed with the client filters / cursor condition. */
   where?: SQL;
+  /** Base order appended after the client sort (tiebreaker / default order). */
+  orderBy?: SQL[];
+  /** Filter-only fields (see `DrizzleFilterField`). */
+  filterFields?: DrizzleFilterFieldMap;
   strictFieldMapping?: boolean;
   selectAlias?: (fieldPath: string) => string;
   operators?: DrizzleSqlOperatorSet;
@@ -597,6 +772,44 @@ function andSql(...expressions: SQL[]): SQL {
 function combineWhere(base: SQL | undefined, extra: SQL | undefined): SQL | undefined {
   if (base && extra) return andSql(base, extra);
   return base ?? extra;
+}
+
+/**
+ * Concatenates the client order with the caller's base order (tiebreaker).
+ * Returns `undefined` when there is nothing to order by.
+ */
+function combineOrderBy(
+  clientOrder: SQL[] | undefined,
+  baseOrder: SQL[] | undefined,
+): SQL[] | undefined {
+  const orderBy = [...(clientOrder ?? []), ...(baseOrder ?? [])];
+  return orderBy.length > 0 ? orderBy : undefined;
+}
+
+/**
+ * Adds the `extraSelect` columns to a generated select shape (mutates it).
+ *
+ * A key already produced by the client selection is accepted when it maps to
+ * the same column (e.g. `id` both selected and forced); a different column
+ * under the same key throws, since one of them would be silently lost.
+ */
+function mergeExtraSelect<TColumn>(
+  selectShape: DrizzleSelectShape<TColumn>,
+  extraSelect: Record<string, TColumn> | undefined,
+  context: string,
+): void {
+  if (!extraSelect) return;
+  for (const [alias, column] of Object.entries(extraSelect)) {
+    const existing = selectShape[alias];
+    if (existing !== undefined && existing !== column) {
+      throw new Error(
+        `[zod-paginate-drizzle] extraSelect key "${alias}" of the ${context} is also produced by ` +
+          'the client selection with another column. Rename the extraSelect key or use ' +
+          '`selectAlias` so both keys differ.',
+      );
+    }
+    selectShape[alias] = column;
+  }
 }
 
 /**
@@ -628,13 +841,20 @@ function hasPresetWhere(query: unknown): boolean {
  * Takes the object owning `buildQuery` (config or relation) rather than the
  * function itself and calls it as a method, so `this` stays bound to the
  * owner for method-style factories (`buildQuery(select) { …this… }`).
+ * `kind` is forwarded as `buildQuery`'s second argument.
  */
 function buildDynamicQuery<TShape, TResult>(
-  owner: { buildQuery: (selectShape: TShape) => DrizzleAutoQuery<TResult> },
+  owner: {
+    buildQuery: (
+      selectShape: TShape,
+      context: DrizzleBuildQueryContext,
+    ) => DrizzleAutoQuery<TResult>;
+  },
   selectShape: TShape,
+  kind: DrizzleQueryKind,
   context: string,
 ): DrizzleDynamicQuery<TResult> {
-  const query = owner.buildQuery(selectShape);
+  const query = owner.buildQuery(selectShape, { kind });
   if (hasPresetWhere(query)) {
     throw new Error(
       `[zod-paginate-drizzle] buildQuery of the ${context} returned a query that already has a ` +
@@ -848,23 +1068,64 @@ function conditionToDrizzleExpr<TColumn, TWhereExpr, TOrderByExpr>(
   return expression;
 }
 
+/** Tells a filter resolver apart from a column / SQL expression. */
+function isFilterResolver<TColumn, TWhereExpr, TOrderByExpr>(
+  filterField: DrizzleFilterField<TColumn, TWhereExpr, TOrderByExpr>,
+): filterField is DrizzleFilterResolver<TColumn, TWhereExpr, TOrderByExpr> {
+  return typeof filterField === 'function';
+}
+
+/**
+ * Converts a condition on a filter-only field. A resolver's result gets
+ * `condition.not` applied by the library; a column goes through the regular
+ * operator conversion (which already handles `not`).
+ */
+function filterFieldToDrizzleExpr<TColumn, TWhereExpr, TOrderByExpr>(
+  condition: Condition,
+  filterField: DrizzleFilterField<TColumn, TWhereExpr, TOrderByExpr>,
+  operators: DrizzleOperatorSet<TColumn, TWhereExpr, TOrderByExpr>,
+): TWhereExpr | undefined {
+  if (!isFilterResolver(filterField)) {
+    return conditionToDrizzleExpr(condition, filterField, operators);
+  }
+  const expression = filterField(condition, { operators });
+  if (expression === undefined) return undefined;
+  return condition.not ? operators.not(expression) : expression;
+}
+
 /**
  * Recursively converts a validated where tree into Drizzle expressions.
+ * Filter-only fields (`filterFields`) take precedence over `fields`.
  */
-function whereNodeToDrizzleExpr<TSchema extends DataSchema, TColumn, TWhereExpr, TOrderByExpr>(
+function whereNodeToDrizzleExpr<
+  TSchema extends DataSchema,
+  TColumn,
+  TWhereExpr,
+  TOrderByExpr,
+  TFilterColumn = TColumn,
+>(
   node: WhereNode,
   fields: DrizzleFieldMap<TSchema, TColumn>,
-  operators: DrizzleOperatorSet<TColumn, TWhereExpr, TOrderByExpr>,
+  operators: DrizzleOperatorSet<TColumn | TFilterColumn, TWhereExpr, TOrderByExpr>,
   strictFieldMapping: boolean,
+  filterFields?: DrizzleFilterFieldMap<TFilterColumn, TWhereExpr, TOrderByExpr>,
 ): TWhereExpr | undefined {
   if (node.type === 'filter') {
+    if (filterFields && Object.hasOwn(filterFields, node.field)) {
+      const filterField = filterFields[node.field];
+      if (filterField !== undefined) {
+        return filterFieldToDrizzleExpr(node.condition, filterField, operators);
+      }
+    }
     const mappedColumn = getMappedColumn(node.field, fields, strictFieldMapping);
     if (!mappedColumn) return undefined;
     return conditionToDrizzleExpr(node.condition, mappedColumn, operators);
   }
 
   const childExpressions = node.items
-    .map((itemNode) => whereNodeToDrizzleExpr(itemNode, fields, operators, strictFieldMapping))
+    .map((itemNode) =>
+      whereNodeToDrizzleExpr(itemNode, fields, operators, strictFieldMapping, filterFields),
+    )
     .filter((expression): expression is TWhereExpr => Boolean(expression));
 
   if (childExpressions.length === 0) return undefined;
@@ -893,9 +1154,10 @@ function buildDrizzleClausesFromPagination<
   TColumn,
   TWhereExpr,
   TOrderByExpr,
+  TFilterColumn = TColumn,
 >(
   pagination: PaginationPayload<TSchema>,
-  config: BuildDrizzleClausesConfig<TSchema, TColumn, TWhereExpr, TOrderByExpr>,
+  config: BuildDrizzleClausesConfig<TSchema, TColumn, TWhereExpr, TOrderByExpr, TFilterColumn>,
 ): DrizzlePaginationClauses<TColumn, TWhereExpr, TOrderByExpr> {
   const strictFieldMapping = config.strictFieldMapping ?? true;
   const aliasBuilder = config.selectAlias ?? defaultSelectAlias;
@@ -913,6 +1175,7 @@ function buildDrizzleClausesFromPagination<
         config.fields,
         config.operators,
         strictFieldMapping,
+        config.filterFields,
       )
     : undefined;
 
@@ -1000,10 +1263,15 @@ export function applyDrizzlePaginationOnQuery<
      */
     buildQuery: (
       selectShape: DrizzleSelectShape<NoInfer<TColumn>>,
+      context: DrizzleBuildQueryContext,
     ) => DrizzleAutoQuery<InferFieldsData<NoInfer<TFields>>[]>;
     fields: TFields & DrizzleFieldMap<TSchema, TColumn>;
     /** Base condition always ANDed with the client filters / cursor condition. */
     where?: SQL;
+    /** Base order appended after the client sort (tiebreaker / default order). */
+    orderBy?: SQL[];
+    /** Filter-only fields (see `DrizzleFilterField`). */
+    filterFields?: DrizzleFilterFieldMap;
     strictFieldMapping?: boolean;
     selectAlias?: (fieldPath: string) => string;
     operators?: DrizzleSqlOperatorSet;
@@ -1011,25 +1279,32 @@ export function applyDrizzlePaginationOnQuery<
 ): {
   query: DrizzleDynamicQuery<InferFieldsData<TFields>[]>;
   clauses: DrizzlePaginationClauses<TColumn, SQL, SQL>;
+  /** Final condition: base `where` AND client filters AND cursor condition. */
+  finalWhere: SQL | undefined;
 } {
   const operators = config.operators ?? getOperatorsForDialect(config.dialect);
 
-  const clauses = buildDrizzleClausesFromPagination<TSchema, TColumn, SQL, SQL>(parsed, {
-    fields: config.fields,
-    operators,
-    selectAlias: config.selectAlias,
-    strictFieldMapping: config.strictFieldMapping,
-  });
+  const clauses = buildDrizzleClausesFromPagination<TSchema, TColumn, SQL, SQL, DrizzleSqlColumn>(
+    parsed,
+    {
+      fields: config.fields,
+      operators,
+      selectAlias: config.selectAlias,
+      strictFieldMapping: config.strictFieldMapping,
+      filterFields: config.filterFields,
+    },
+  );
 
-  let query = buildDynamicQuery(config, clauses.select, 'main query');
+  let query = buildDynamicQuery(config, clauses.select, 'main', 'main query');
 
   const where = combineWhere(config.where, clauses.where);
   if (where) {
     query = query.where(where);
   }
 
-  if (clauses.orderBy && clauses.orderBy.length > 0) {
-    query = query.orderBy(...clauses.orderBy);
+  const orderBy = combineOrderBy(clauses.orderBy, config.orderBy);
+  if (orderBy) {
+    query = query.orderBy(...orderBy);
   }
 
   if (typeof clauses.limit === 'number') {
@@ -1040,7 +1315,7 @@ export function applyDrizzlePaginationOnQuery<
     query = query.offset(clauses.offset);
   }
 
-  return { query, clauses };
+  return { query, clauses, finalWhere: where };
 }
 
 // ─── Relation support ─────────────────────────────────────────────────────
@@ -1148,20 +1423,19 @@ function rewriteWhereNodeForRelation(node: WhereNode, relationName: string): Whe
 }
 
 /**
- * Recursively rewrites a `WhereNode` tree, removing filters that belong
- * to any of the provided relation names (keeping only main-table filters).
- * Returns `undefined` when all filters were stripped.
+ * Recursively rewrites a `WhereNode` tree, removing the filters whose field
+ * matches `isRemoved`. Returns `undefined` when all filters were stripped.
  */
-function rewriteWhereNodeWithoutRelations(
+function removeFilters(
   node: WhereNode,
-  relationNames: string[],
+  isRemoved: (field: string) => boolean,
 ): WhereNode | undefined {
   if (node.type === 'filter') {
-    return belongsToAnyRelation(node.field, relationNames) ? undefined : node;
+    return isRemoved(node.field) ? undefined : node;
   }
 
   const keptItems = node.items
-    .map((child) => rewriteWhereNodeWithoutRelations(child, relationNames))
+    .map((child) => removeFilters(child, isRemoved))
     .filter((child): child is WhereNode => child !== undefined);
 
   if (keptItems.length === 0) return undefined;
@@ -1171,10 +1445,65 @@ function rewriteWhereNodeWithoutRelations(
 }
 
 /**
+ * Returns `true` when a relation must be queried: the client selects at least
+ * one of its fields, or it declares `extraSelect` columns. Other relations are
+ * skipped and their key is left out of the assembled rows.
+ */
+function isRelationRequested(
+  relation: AnyDrizzleRelation,
+  selectPaths: readonly string[] | undefined,
+): boolean {
+  if (relation.extraSelect && Object.keys(relation.extraSelect).length > 0) return true;
+  if (!selectPaths) return false;
+  return selectPaths.some(
+    (fieldPath) => stripRelationPrefix(fieldPath, relation.relationName) !== undefined,
+  );
+}
+
+/**
+ * Select shape entries of the parent key column(s) of the given relations,
+ * injected in the main query so child rows can be matched to their parent.
+ */
+function buildParentKeyFields(
+  relations: readonly AnyDrizzleRelation[],
+): DrizzleSelectShape<DrizzleSqlColumn> {
+  const parentKeyFields: DrizzleSelectShape<DrizzleSqlColumn> = {};
+  for (const relation of relations) {
+    const parentKeys = toArray(relation.parentKey);
+    const pkAliases = collectAliases(buildPkAliases(relation.relationName, parentKeys));
+    for (let i = 0; i < parentKeys.length; i++) {
+      const alias = pkAliases[i];
+      const col = parentKeys[i];
+      if (alias !== undefined && col !== undefined) {
+        parentKeyFields[alias] = col;
+      }
+    }
+  }
+  return parentKeyFields;
+}
+
+/**
+ * Runs the scoped relation queries. A relation without parent scope (no
+ * parent row, or only null parent keys) cannot match any row: its query is
+ * not sent and it gets an empty result, instead of running unscoped and
+ * reading the whole child table.
+ */
+function runScopedRelationQueries(
+  scoped: { scope: SQL | undefined; relationQuery: DrizzleRelationQuery<DrizzleSqlColumn> }[],
+): Promise<Record<string, unknown>[][]> {
+  return Promise.all(
+    scoped.map(({ scope, relationQuery }) =>
+      scope ? relationQuery.query : Promise.resolve<Record<string, unknown>[]>([]),
+    ),
+  );
+}
+
+/**
  * Executes a `COUNT(*)` query using the provided `buildQuery` factory.
  *
  * `where` must be the **final** condition (base condition included), so the
- * count matches the rows returned by the main query.
+ * count matches the rows returned by the main query. `count.distinct` turns
+ * it into `count(distinct col)`. `buildQuery` receives `{ kind: 'count' }`.
  *
  * Works around the type mismatch between `TColumn`-typed `buildQuery` and
  * the `SQL` type of `sql\`count(*)\`` by leveraging the fact that Drizzle's
@@ -1185,12 +1514,20 @@ function rewriteWhereNodeWithoutRelations(
  * concurrently with the main query.
  */
 function executeCountQuery<TColumn extends DrizzleSqlColumn>(
-  owner: { buildQuery: (selectShape: DrizzleSelectShape<TColumn>) => DrizzleAutoQuery },
+  owner: {
+    buildQuery: (
+      selectShape: DrizzleSelectShape<TColumn>,
+      context: DrizzleBuildQueryContext,
+    ) => DrizzleAutoQuery;
+  },
   where: SQL | undefined,
+  count: DrizzleCountConfig | undefined,
 ): PromiseLike<number> {
-  const countSelect = { count: sql<number>`count(*)` };
+  const countSelect = {
+    count: count ? sql<number>`count(distinct ${count.distinct})` : sql<number>`count(*)`,
+  };
   // @ts-expect-error - Drizzle accepts SQL in select shape at runtime
-  let countQuery = buildDynamicQuery(owner, countSelect, 'count query');
+  let countQuery = buildDynamicQuery(owner, countSelect, 'count', 'count query');
   if (where) {
     countQuery = countQuery.where(where);
   }
@@ -1286,6 +1623,7 @@ function buildSingleRelationQuery(
     strictFieldMapping,
     selectAlias,
   );
+  mergeExtraSelect(selectShape, relation.extraSelect, `relation "${relation.relationName}"`);
 
   // Always include the foreign key(s) so we can match parent ↔ child.
   const foreignKeys = toArray(relation.foreignKey);
@@ -1335,7 +1673,12 @@ function buildSingleRelationQuery(
   }
 
   // ── Build query ─────────────────────────────────────────────────
-  let query = buildDynamicQuery(relation, selectShape, `relation "${relation.relationName}"`);
+  let query = buildDynamicQuery(
+    relation,
+    selectShape,
+    'relation',
+    `relation "${relation.relationName}"`,
+  );
 
   // Base condition AND relation-level filters AND parent-scope IN clause.
   const combinedWhere = combineWhere(relation.where, combineWhere(relationWhere, parentScope));
@@ -1384,6 +1727,7 @@ function buildSelectOnlyRelationQuery(
     strictFieldMapping,
     selectAlias,
   );
+  mergeExtraSelect(selectShape, relation.extraSelect, `relation "${relation.relationName}"`);
 
   // Always include the foreign key(s) so we can match parent ↔ child.
   const foreignKeys = toArray(relation.foreignKey);
@@ -1400,6 +1744,7 @@ function buildSelectOnlyRelationQuery(
   let relationQuery: DrizzleDynamicQuery = buildDynamicQuery(
     relation,
     selectShape,
+    'relation',
     `relation "${relation.relationName}"`,
   );
 
@@ -1429,12 +1774,18 @@ export interface GeneratePaginationQueryConfig<
   TColumn extends DrizzleSqlColumn,
   TFields extends Record<string, TColumn>,
   TRelations extends readonly AnyDrizzleRelation[],
+  TExtra extends Record<string, DrizzleSqlColumn> = Record<never, never>,
 > {
   /** Database dialect — determines the default operator set (`'pg'` or `'mysql'`). */
   dialect: DrizzleDialect;
   /**
    * Factory that receives the generated select shape and must return a Drizzle
    * query builder (e.g. `db.select(select).from(table)`).
+   *
+   * Called once for the main query (`context.kind === 'main'`) and, for a
+   * `LIMIT_OFFSET` pagination, once for the count query
+   * (`context.kind === 'count'`, select shape `{ count }`): use it to leave
+   * out what the count does not need (`GROUP BY`, `ORDER BY`, optional joins).
    *
    * **Do not call `.where()` inside `buildQuery`**: the library calls
    * `.where()` on the returned query and Drizzle replaces the previous
@@ -1443,6 +1794,7 @@ export interface GeneratePaginationQueryConfig<
    */
   buildQuery: (
     selectShape: DrizzleSelectShape<NoInfer<TColumn>>,
+    context: DrizzleBuildQueryContext,
   ) => DrizzleAutoQuery<InferFieldsData<NoInfer<TFields>>[]>;
   /**
    * Map from allowed field paths (used in `select`, `filters`, `sortBy`) to
@@ -1455,9 +1807,33 @@ export interface GeneratePaginationQueryConfig<
    * filters and the cursor condition.
    *
    * Not included in the returned `clauses.where`, which only reflects the
-   * condition derived from the parsed pagination.
+   * condition derived from the parsed pagination (see `finalWhere`).
    */
   where?: SQL;
+  /**
+   * Base order of the main query, appended after the client sort: default
+   * order when the client sends none, tiebreaker otherwise. Not applied to
+   * the count query.
+   */
+  orderBy?: SQL[];
+  /**
+   * Columns always selected on the main query, whatever the client selection,
+   * and kept in the rows (typed as always present). For the columns the
+   * caller needs to map or post-process rows.
+   */
+  extraSelect?: TExtra;
+  /**
+   * Filter-only fields: usable in client filters, never selected nor sorted.
+   * Checked before `fields`. A key may be relation-prefixed
+   * (`"posts.title"`): the filter then applies to the **main** query (e.g. an
+   * `EXISTS` on the child table) and not to the relation query.
+   */
+  filterFields?: DrizzleFilterFieldMap;
+  /**
+   * How the count query counts rows. Defaults to `count(*)`; use
+   * `{ distinct: column }` when joins repeat a row.
+   */
+  count?: DrizzleCountConfig;
   /** Relations to fetch as separate queries and assemble into parent rows. */
   relations?: TRelations;
   /**
@@ -1524,50 +1900,62 @@ export function generatePaginationQuery<
   TColumn extends DrizzleSqlColumn,
   TFields extends Record<string, TColumn>,
   const TRelations extends readonly AnyDrizzleRelation[],
+  TExtra extends Record<string, DrizzleSqlColumn> = Record<never, never>,
 >(
   parsed: PaginationPayload<TSchema, 'LIMIT_OFFSET'>,
-  config: GeneratePaginationQueryConfig<TSchema, TColumn, TFields, TRelations>,
-): DrizzlePaginationResult<TColumn, TFields, TRelations, 'LIMIT_OFFSET'>;
+  config: GeneratePaginationQueryConfig<TSchema, TColumn, TFields, TRelations, TExtra>,
+): DrizzlePaginationResult<TColumn, TFields, TRelations, 'LIMIT_OFFSET', TExtra>;
 
 export function generatePaginationQuery<
   TSchema extends DataSchema,
   TColumn extends DrizzleSqlColumn,
   TFields extends Record<string, TColumn>,
   const TRelations extends readonly AnyDrizzleRelation[],
+  TExtra extends Record<string, DrizzleSqlColumn> = Record<never, never>,
 >(
   parsed: PaginationPayload<TSchema, 'CURSOR'>,
-  config: GeneratePaginationQueryConfig<TSchema, TColumn, TFields, TRelations>,
-): DrizzlePaginationResult<TColumn, TFields, TRelations, 'CURSOR'>;
+  config: GeneratePaginationQueryConfig<TSchema, TColumn, TFields, TRelations, TExtra>,
+): DrizzlePaginationResult<TColumn, TFields, TRelations, 'CURSOR', TExtra>;
 
 export function generatePaginationQuery<
   TSchema extends DataSchema,
   TColumn extends DrizzleSqlColumn,
   TFields extends Record<string, TColumn>,
   const TRelations extends readonly AnyDrizzleRelation[],
+  TExtra extends Record<string, DrizzleSqlColumn> = Record<never, never>,
   TType extends PaginationType = PaginationType,
 >(
   parsed: PaginationPayload<TSchema, TType>,
-  config: GeneratePaginationQueryConfig<TSchema, TColumn, TFields, TRelations>,
-): DrizzlePaginationResult<TColumn, TFields, TRelations, TType>;
+  config: GeneratePaginationQueryConfig<TSchema, TColumn, TFields, TRelations, TExtra>,
+): DrizzlePaginationResult<TColumn, TFields, TRelations, TType, TExtra>;
 
 export function generatePaginationQuery<
   TSchema extends DataSchema,
   TColumn extends DrizzleSqlColumn,
   TFields extends Record<string, TColumn>,
   const TRelations extends readonly AnyDrizzleRelation[],
+  TExtra extends Record<string, DrizzleSqlColumn> = Record<never, never>,
 >(
   parsed: PaginationPayload<TSchema>,
-  config: GeneratePaginationQueryConfig<TSchema, TColumn, TFields, TRelations>,
-): DrizzlePaginationResult<TColumn, TFields, TRelations> {
+  config: GeneratePaginationQueryConfig<TSchema, TColumn, TFields, TRelations, TExtra>,
+): DrizzlePaginationResult<TColumn, TFields, TRelations, PaginationType, TExtra> {
   const operators = config.operators ?? getOperatorsForDialect(config.dialect);
   const aliasBuilder = config.selectAlias ?? defaultSelectAlias;
   const strictFieldMapping = config.strictFieldMapping ?? true;
+  const filterFields = config.filterFields;
   // @ts-expect-error -- empty array is a valid runtime fallback for TRelations
   const relations: TRelations = config.relations ?? [];
   const relationNames = relations.map((r) => r.relationName);
+  const selectPaths = parsed.select?.map(String);
+  // Relations the client selects nothing from are not queried at all.
+  const requestedRelations = relations.filter((r) => isRelationRequested(r, selectPaths));
 
   // ── Partition the parsed pagination ─────────────────────────────
   const pagination = parsed;
+
+  // Filter-only fields belong to the main query, even when relation-prefixed.
+  const isMainFilterField = (field: string): boolean =>
+    filterFields !== undefined && Object.hasOwn(filterFields, field);
 
   // Remove relation-prefixed paths from the main select.
   const mainSelect = pagination.select
@@ -1576,8 +1964,17 @@ export function generatePaginationQuery<
 
   // Remove relation-prefixed filters from the main query.
   const mainFilters = pagination.filters
-    ? rewriteWhereNodeWithoutRelations(pagination.filters, relationNames)
+    ? removeFilters(
+        pagination.filters,
+        (field) => belongsToAnyRelation(field, relationNames) && !isMainFilterField(field),
+      )
     : undefined;
+
+  // Relation queries never see the filters claimed by the main query.
+  const relationPagination: PaginationPayload<DataSchema> = {
+    ...pagination,
+    filters: pagination.filters ? removeFilters(pagination.filters, isMainFilterField) : undefined,
+  };
 
   // Remove relation-prefixed sort items from the main query.
   const mainSortBy = pagination.sortBy
@@ -1585,20 +1982,6 @@ export function generatePaginationQuery<
         (sortItem) => !belongsToAnyRelation(`${sortItem.property}`, relationNames),
       )
     : undefined;
-
-  // Inject parent key columns (needed for assembling).
-  const parentKeyFields: DrizzleSelectShape<DrizzleSqlColumn> = {};
-  for (const relation of relations) {
-    const parentKeys = toArray(relation.parentKey);
-    const pkAliases = collectAliases(buildPkAliases(relation.relationName, parentKeys));
-    for (let i = 0; i < parentKeys.length; i++) {
-      const alias = pkAliases[i];
-      const col = parentKeys[i];
-      if (alias !== undefined && col !== undefined) {
-        parentKeyFields[alias] = col;
-      }
-    }
-  }
 
   // Build the main pagination clauses (without relation fields).
   const mainPagination: PaginationPayload<DataSchema> = {
@@ -1608,15 +1991,20 @@ export function generatePaginationQuery<
     sortBy: mainSortBy && mainSortBy.length > 0 ? mainSortBy : undefined,
   };
 
-  const clauses = buildDrizzleClausesFromPagination<TSchema, TColumn, SQL, SQL>(mainPagination, {
-    fields: config.fields,
-    operators,
-    selectAlias: aliasBuilder,
-    strictFieldMapping,
-  });
+  const clauses = buildDrizzleClausesFromPagination<TSchema, TColumn, SQL, SQL, DrizzleSqlColumn>(
+    mainPagination,
+    {
+      fields: config.fields,
+      operators,
+      selectAlias: aliasBuilder,
+      strictFieldMapping,
+      filterFields,
+    },
+  );
 
-  // Inject parent key columns into the select shape.
-  Object.assign(clauses.select, parentKeyFields);
+  // Inject the forced columns, then the parent key columns (needed for assembling).
+  mergeExtraSelect<DrizzleSqlColumn>(clauses.select, config.extraSelect, 'main query');
+  Object.assign(clauses.select, buildParentKeyFields(requestedRelations));
 
   // Inject the cursor property column so that cursor metadata can always be
   // computed, even when the client did not explicitly select the field.
@@ -1630,7 +2018,7 @@ export function generatePaginationQuery<
     }
   }
 
-  let query: DrizzleDynamicQuery = buildDynamicQuery(config, clauses.select, 'main query');
+  let query: DrizzleDynamicQuery = buildDynamicQuery(config, clauses.select, 'main', 'main query');
 
   // Final condition for both the main and the count query.
   const mainWhere = combineWhere(config.where, clauses.where);
@@ -1638,8 +2026,9 @@ export function generatePaginationQuery<
   if (mainWhere) {
     query = query.where(mainWhere);
   }
-  if (clauses.orderBy && clauses.orderBy.length > 0) {
-    query = query.orderBy(...clauses.orderBy);
+  const orderBy = combineOrderBy(clauses.orderBy, config.orderBy);
+  if (orderBy) {
+    query = query.orderBy(...orderBy);
   }
   if (typeof clauses.limit === 'number') {
     query = query.limit(clauses.limit);
@@ -1649,12 +2038,18 @@ export function generatePaginationQuery<
   }
 
   // ── Build relation queries ──────────────────────────────────────
-  const relationQueries = relations.map((relation) =>
-    buildSingleRelationQuery(pagination, relation, operators, aliasBuilder, strictFieldMapping),
+  const relationQueries = requestedRelations.map((relation) =>
+    buildSingleRelationQuery(
+      relationPagination,
+      relation,
+      operators,
+      aliasBuilder,
+      strictFieldMapping,
+    ),
   );
 
   // ── assemble / execute helpers ──────────────────────────────────
-  type AssembledRow = InferAssembledRow<TFields, TRelations>;
+  type AssembledRow = InferAssembledRow<TFields, TRelations, TExtra>;
 
   const assemble = (
     mainRows: Record<string, unknown>[],
@@ -1664,18 +2059,20 @@ export function generatePaginationQuery<
       assembleDrizzleRelations(mainRows, relationQueries, relationResults),
     );
 
-  type ExecuteResult = DrizzlePaginationExecuteResult<TFields, TRelations>;
+  type ExecuteResult = DrizzlePaginationExecuteResult<TFields, TRelations, PaginationType, TExtra>;
 
   const execute = async (): Promise<ExecuteResult> => {
     // Start count query early so it runs in parallel with the main query.
     const countPromise: PromiseLike<number> =
-      parsed.type === 'LIMIT_OFFSET' ? executeCountQuery(config, mainWhere) : Promise.resolve(0);
+      parsed.type === 'LIMIT_OFFSET'
+        ? executeCountQuery(config, mainWhere, config.count)
+        : Promise.resolve(0);
 
     // Execute main query first to obtain parent IDs for relation scoping.
     const mainRows: Record<string, unknown>[] = await query;
 
     // Build scoped relation queries (filtered by parent IDs).
-    const scopedQueries = relations.map((relation) => {
+    const scoped = requestedRelations.map((relation) => {
       const scope = buildRelationScope(
         mainRows,
         relation.relationName,
@@ -1683,21 +2080,25 @@ export function generatePaginationQuery<
         relation.foreignKey,
         operators,
       );
-      return buildSingleRelationQuery(
-        pagination,
+      const relationQuery = buildSingleRelationQuery(
+        relationPagination,
         relation,
         operators,
         aliasBuilder,
         strictFieldMapping,
         scope,
       );
+      return { scope, relationQuery };
     });
 
-    const scopedRelationResults =
-      scopedQueries.length > 0 ? await Promise.all(scopedQueries.map((rq) => rq.query)) : [];
+    const scopedRelationResults = await runScopedRelationQueries(scoped);
 
     const data = coerceAssembledRows<AssembledRow>(
-      assembleDrizzleRelations(mainRows, scopedQueries, scopedRelationResults),
+      assembleDrizzleRelations(
+        mainRows,
+        scoped.map(({ relationQuery }) => relationQuery),
+        scopedRelationResults,
+      ),
     );
 
     // Build pagination metadata depending on the type.
@@ -1713,7 +2114,7 @@ export function generatePaginationQuery<
     return { data, pagination: paginationMeta };
   };
 
-  return { query, clauses, relationQueries, assemble, execute };
+  return { query, clauses, finalWhere: mainWhere, relationQueries, assemble, execute };
 }
 
 /**
@@ -1758,137 +2159,116 @@ export function generatePaginationQuery<
  * const data = result.assemble(mainRows, relationRows);
  * ```
  */
+/** Configuration object for `generateSelectQuery`. */
+export interface GenerateSelectQueryConfig<
+  TSchema extends DataSchema,
+  TColumn extends DrizzleSqlColumn,
+  TFields extends Record<string, TColumn>,
+  TRelations extends readonly AnyDrizzleRelation[],
+  TExtra extends Record<string, DrizzleSqlColumn> = Record<never, never>,
+> {
+  /**
+   * Factory that receives the generated select shape and must return a Drizzle
+   * query builder (e.g. `db.select(select).from(table)`). Receives
+   * `{ kind: 'main' }` as second argument.
+   *
+   * **Do not call `.where()` inside `buildQuery`** (an error is thrown): use
+   * the `where` option instead.
+   */
+  buildQuery: (
+    selectShape: DrizzleSelectShape<NoInfer<TColumn>>,
+    context: DrizzleBuildQueryContext,
+  ) => DrizzleAutoQuery<InferFieldsData<NoInfer<TFields>>[]>;
+  /** Map from allowed field paths to Drizzle column references. */
+  fields: TFields & DrizzleFieldMap<TSchema, TColumn>;
+  /** Base condition always applied to the main query. */
+  where?: SQL;
+  /** Order of the main query. */
+  orderBy?: SQL[];
+  /**
+   * Columns always selected on the main query, whatever the client selection,
+   * and kept in the rows (typed as always present).
+   */
+  extraSelect?: TExtra;
+  /** Relations to fetch as separate queries and assemble into parent rows. */
+  relations?: TRelations;
+  /**
+   * When `true` (default), throws if a requested field has no mapping in `fields`.
+   * Set to `false` to silently ignore unmapped fields.
+   */
+  strictFieldMapping?: boolean;
+  /**
+   * Custom alias generator for select keys. Receives a dotted field path
+   * (e.g. `"posts.title"`) and must return a valid SQL alias.
+   * Defaults to replacing dots with underscores (`"posts_title"`).
+   */
+  selectAlias?: (fieldPath: string) => string;
+}
+
 export function generateSelectQuery<
   TSchema extends DataSchema,
   TColumn extends DrizzleSqlColumn,
   TFields extends Record<string, TColumn>,
   const TRelations extends readonly AnyDrizzleRelation[],
+  TExtra extends Record<string, DrizzleSqlColumn> = Record<never, never>,
 >(
   parsed: SelectQueryPayload<TSchema> & { responseType: 'one' },
-  config: {
-    /**
-     * Factory that receives the generated select shape and must return a Drizzle query builder.
-     * Must not call `.where()` (throws): use the `where` option instead.
-     */
-    buildQuery: (
-      selectShape: DrizzleSelectShape<NoInfer<TColumn>>,
-    ) => DrizzleAutoQuery<InferFieldsData<NoInfer<TFields>>[]>;
-    /** Map from allowed field paths to Drizzle column references. */
-    fields: TFields & DrizzleFieldMap<TSchema, TColumn>;
-    /** Base condition always applied to the main query. */
-    where?: SQL;
-    /** Relations to fetch as separate queries and assemble into parent rows. */
-    relations?: TRelations;
-    /** When `true` (default), throws if a requested field has no mapping in `fields`. */
-    strictFieldMapping?: boolean;
-    /** Custom alias generator for select keys. Defaults to replacing dots with underscores. */
-    selectAlias?: (fieldPath: string) => string;
-  },
-): DrizzleSelectWithRelationsResult<TSchema, TFields, TRelations, 'one'>;
+  config: GenerateSelectQueryConfig<TSchema, TColumn, TFields, TRelations, TExtra>,
+): DrizzleSelectWithRelationsResult<TSchema, TFields, TRelations, 'one', TExtra>;
 
 export function generateSelectQuery<
   TSchema extends DataSchema,
   TColumn extends DrizzleSqlColumn,
   TFields extends Record<string, TColumn>,
   const TRelations extends readonly AnyDrizzleRelation[],
+  TExtra extends Record<string, DrizzleSqlColumn> = Record<never, never>,
 >(
   parsed: SelectQueryPayload<TSchema>,
-  config: {
-    /**
-     * Factory that receives the generated select shape and must return a Drizzle query builder.
-     * Must not call `.where()` (throws): use the `where` option instead.
-     */
-    buildQuery: (
-      selectShape: DrizzleSelectShape<NoInfer<TColumn>>,
-    ) => DrizzleAutoQuery<InferFieldsData<NoInfer<TFields>>[]>;
-    /** Map from allowed field paths to Drizzle column references. */
-    fields: TFields & DrizzleFieldMap<TSchema, TColumn>;
-    /** Base condition always applied to the main query. */
-    where?: SQL;
-    /** Relations to fetch as separate queries and assemble into parent rows. */
-    relations?: TRelations;
-    /** When `true` (default), throws if a requested field has no mapping in `fields`. */
-    strictFieldMapping?: boolean;
-    /** Custom alias generator for select keys. Defaults to replacing dots with underscores. */
-    selectAlias?: (fieldPath: string) => string;
-  },
-): DrizzleSelectWithRelationsResult<TSchema, TFields, TRelations>;
+  config: GenerateSelectQueryConfig<TSchema, TColumn, TFields, TRelations, TExtra>,
+): DrizzleSelectWithRelationsResult<TSchema, TFields, TRelations, 'many', TExtra>;
 
 export function generateSelectQuery<
   TSchema extends DataSchema,
   TColumn extends DrizzleSqlColumn,
   TFields extends Record<string, TColumn>,
   const TRelations extends readonly AnyDrizzleRelation[],
+  TExtra extends Record<string, DrizzleSqlColumn> = Record<never, never>,
 >(
   parsed: SelectQueryPayload<TSchema>,
-  config: {
-    /**
-     * Factory that receives the generated select shape and must return a Drizzle
-     * query builder (e.g. `db.select(select).from(table)`).
-     *
-     * **Do not call `.where()` inside `buildQuery`** (an error is thrown): use
-     * the `where` option instead.
-     */
-    buildQuery: (
-      selectShape: DrizzleSelectShape<NoInfer<TColumn>>,
-    ) => DrizzleAutoQuery<InferFieldsData<NoInfer<TFields>>[]>;
-    /**
-     * Map from allowed field paths to Drizzle column references.
-     */
-    fields: TFields & DrizzleFieldMap<TSchema, TColumn>;
-    /** Base condition always applied to the main query. */
-    where?: SQL;
-    /** Relations to fetch as separate queries and assemble into parent rows. */
-    relations?: TRelations;
-    /**
-     * When `true` (default), throws if a requested field has no mapping in `fields`.
-     * Set to `false` to silently ignore unmapped fields.
-     */
-    strictFieldMapping?: boolean;
-    /**
-     * Custom alias generator for select keys. Receives a dotted field path
-     * (e.g. `"posts.title"`) and must return a valid SQL alias.
-     * Defaults to replacing dots with underscores (`"posts_title"`).
-     */
-    selectAlias?: (fieldPath: string) => string;
-  },
-): DrizzleSelectWithRelationsResult<TSchema, TFields, TRelations, SelectResponseType> {
+  config: GenerateSelectQueryConfig<TSchema, TColumn, TFields, TRelations, TExtra>,
+): DrizzleSelectWithRelationsResult<TSchema, TFields, TRelations, SelectResponseType, TExtra> {
   const aliasBuilder = config.selectAlias ?? defaultSelectAlias;
   const strictFieldMapping = config.strictFieldMapping ?? true;
   // @ts-expect-error -- empty array is a valid runtime fallback for TRelations
   const relations: TRelations = config.relations ?? [];
   const relationNames = relations.map((r) => r.relationName);
+  const selectPaths = parsed.fields.map(String);
+  // Relations the client selects nothing from are not queried at all.
+  const requestedRelations = relations.filter((r) => isRelationRequested(r, selectPaths));
 
   // ── Partition select paths ──────────────────────────────────────
-  const mainSelect = parsed.fields.filter((fp) => !belongsToAnyRelation(`${fp}`, relationNames));
+  const mainSelect = selectPaths.filter((fp) => !belongsToAnyRelation(fp, relationNames));
 
   // ── Build the main select shape ─────────────────────────────────
   const mainSelectShape = buildSelectShapeInternal(
-    mainSelect.map(String),
+    mainSelect,
     config.fields,
     strictFieldMapping,
     aliasBuilder,
   );
 
-  // Inject parent key columns (needed for assembling).
-  const parentKeyFields: DrizzleSelectShape<DrizzleSqlColumn> = {};
-  for (const relation of relations) {
-    const parentKeys = toArray(relation.parentKey);
-    const pkAliases = collectAliases(buildPkAliases(relation.relationName, parentKeys));
-    for (let i = 0; i < parentKeys.length; i++) {
-      const alias = pkAliases[i];
-      const col = parentKeys[i];
-      if (alias !== undefined && col !== undefined) {
-        parentKeyFields[alias] = col;
-      }
-    }
-  }
-  Object.assign(mainSelectShape, parentKeyFields);
+  // Inject the forced columns, then the parent key columns (needed for assembling).
+  mergeExtraSelect<DrizzleSqlColumn>(mainSelectShape, config.extraSelect, 'main query');
+  Object.assign(mainSelectShape, buildParentKeyFields(requestedRelations));
 
-  let query: DrizzleDynamicQuery = buildDynamicQuery(config, mainSelectShape, 'main query');
+  let query: DrizzleDynamicQuery = buildDynamicQuery(config, mainSelectShape, 'main', 'main query');
 
   if (config.where) {
     query = query.where(config.where);
+  }
+
+  if (config.orderBy && config.orderBy.length > 0) {
+    query = query.orderBy(...config.orderBy);
   }
 
   // When responseType is 'one', limit to a single row.
@@ -1900,13 +2280,12 @@ export function generateSelectQuery<
   const scopeOperators = createPgDrizzleOperators();
 
   // ── Build relation queries (select-only, no filters/sort) ───────
-  const selectPaths = parsed.fields.map(String);
-  const relationQueries = relations.map((relation) =>
+  const relationQueries = requestedRelations.map((relation) =>
     buildSelectOnlyRelationQuery(selectPaths, relation, aliasBuilder, strictFieldMapping),
   );
 
   // ── assemble / execute helpers ──────────────────────────────────
-  type AssembledRow = InferAssembledRow<TFields, TRelations>;
+  type AssembledRow = InferAssembledRow<TFields, TRelations, TExtra>;
   type ExecuteResult = SelectResponse<TSchema, AllowedPath<TSchema>, SelectResponseType>;
 
   const assemble = (
@@ -1922,7 +2301,7 @@ export function generateSelectQuery<
     const mainRows: Record<string, unknown>[] = await query;
 
     // Build scoped relation queries (filtered by parent IDs).
-    const scopedQueries = relations.map((relation) => {
+    const scoped = requestedRelations.map((relation) => {
       const scope = buildRelationScope(
         mainRows,
         relation.relationName,
@@ -1930,20 +2309,24 @@ export function generateSelectQuery<
         relation.foreignKey,
         scopeOperators,
       );
-      return buildSelectOnlyRelationQuery(
+      const relationQuery = buildSelectOnlyRelationQuery(
         selectPaths,
         relation,
         aliasBuilder,
         strictFieldMapping,
         scope,
       );
+      return { scope, relationQuery };
     });
 
-    const scopedRelationResults =
-      scopedQueries.length > 0 ? await Promise.all(scopedQueries.map((rq) => rq.query)) : [];
+    const scopedRelationResults = await runScopedRelationQueries(scoped);
 
     const rows = coerceAssembledRows<AssembledRow>(
-      assembleDrizzleRelations(mainRows, scopedQueries, scopedRelationResults),
+      assembleDrizzleRelations(
+        mainRows,
+        scoped.map(({ relationQuery }) => relationQuery),
+        scopedRelationResults,
+      ),
     );
 
     if (parsed.responseType === 'one') {
@@ -1959,6 +2342,7 @@ export function generateSelectQuery<
     return { data };
   };
 
+  // @ts-expect-error -- `execute` returns the untyped SelectResponse; extra columns are added at runtime
   return { query, relationQueries, assemble, execute };
 }
 
