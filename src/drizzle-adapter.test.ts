@@ -166,6 +166,7 @@ describe('applyDrizzlePaginationOnQuery', () => {
         name: users.name,
         age: users.age,
       }),
+      { kind: 'main' },
     );
   });
 
@@ -745,6 +746,7 @@ describe('generatePaginationQuery', () => {
     expect(buildMainQuery).toHaveBeenCalledTimes(1);
     expect(buildMainQuery).toHaveBeenCalledWith(
       expect.objectContaining({ name: users.name, __pk_posts: users.id }),
+      { kind: 'main' },
     );
     expect(buildMainQuery).not.toHaveBeenCalledWith(
       expect.objectContaining({ posts_title: expect.anything() }),
@@ -759,6 +761,7 @@ describe('generatePaginationQuery', () => {
       type: 'LIMIT_OFFSET',
       page: 1,
       limit: 10,
+      select: ['name', 'posts.title'],
       filters: {
         type: 'and',
         items: [
@@ -806,6 +809,7 @@ describe('generatePaginationQuery', () => {
       type: 'LIMIT_OFFSET',
       page: 1,
       limit: 10,
+      select: ['name', 'posts.title'],
       sortBy: [
         { property: 'name', direction: 'ASC' },
         { property: 'posts.title', direction: 'DESC' },
@@ -843,6 +847,7 @@ describe('generatePaginationQuery', () => {
       type: 'LIMIT_OFFSET',
       page: 1,
       limit: 10,
+      select: ['posts.title'],
     });
 
     generatePaginationQuery(parsed, {
@@ -873,6 +878,7 @@ describe('generatePaginationQuery', () => {
       type: 'LIMIT_OFFSET',
       page: 1,
       limit: 10,
+      select: ['posts.title'],
       sortBy: [{ property: 'posts.title', direction: 'ASC' }],
     });
 
@@ -904,6 +910,7 @@ describe('generatePaginationQuery', () => {
       type: 'LIMIT_OFFSET',
       page: 1,
       limit: 10,
+      select: ['posts.title'],
     });
 
     const result = generatePaginationQuery(parsed, {
@@ -958,7 +965,7 @@ describe('generatePaginationQuery', () => {
     expect(relationQuery.offsetCalls).toHaveLength(0);
   });
 
-  it('always injects parent key into main select shape', () => {
+  it('injects the parent key into the main select shape when the relation is selected', () => {
     const mainQuery = new QuerySpy();
     const relationQuery = new QuerySpy();
     const buildMainQuery = vi.fn((): QuerySpy => mainQuery);
@@ -967,6 +974,7 @@ describe('generatePaginationQuery', () => {
       type: 'LIMIT_OFFSET',
       page: 1,
       limit: 10,
+      select: ['posts.title'],
     });
 
     generatePaginationQuery(parsed, {
@@ -984,7 +992,9 @@ describe('generatePaginationQuery', () => {
       ],
     });
 
-    expect(buildMainQuery).toHaveBeenCalledWith(expect.objectContaining({ __pk_posts: users.id }));
+    expect(buildMainQuery).toHaveBeenCalledWith(expect.objectContaining({ __pk_posts: users.id }), {
+      kind: 'main',
+    });
   });
 
   it('always injects foreign key into relation select shape', () => {
@@ -1019,6 +1029,7 @@ describe('generatePaginationQuery', () => {
         __fk: postsTable.authorId,
         title: postsTable.title,
       }),
+      { kind: 'relation' },
     );
   });
 
@@ -1181,7 +1192,9 @@ describe('generatePaginationQuery', () => {
       fields: { id: users.id, name: users.name },
     });
 
-    expect(buildMainQuery).toHaveBeenCalledWith(expect.objectContaining({ id: users.id }));
+    expect(buildMainQuery).toHaveBeenCalledWith(expect.objectContaining({ id: users.id }), {
+      kind: 'main',
+    });
     expect(result.clauses.cursorProperty).toBe('id');
   });
 
@@ -1203,7 +1216,9 @@ describe('generatePaginationQuery', () => {
     });
 
     expect(buildMainQuery).toHaveBeenCalledTimes(1);
-    expect(buildMainQuery).toHaveBeenCalledWith(expect.objectContaining({ id: users.id }));
+    expect(buildMainQuery).toHaveBeenCalledWith(expect.objectContaining({ id: users.id }), {
+      kind: 'main',
+    });
   });
 });
 
@@ -1240,7 +1255,7 @@ describe('generateSelectQuery', () => {
   it('injects parent key aliases into the main select shape', () => {
     const buildMainQuery = vi.fn((): QuerySpy => new QuerySpy());
 
-    const parsed = toSelectParsed(['name']);
+    const parsed = toSelectParsed(['name', 'posts.title']);
 
     generateSelectQuery(parsed, {
       buildQuery: buildMainQuery,
@@ -1262,6 +1277,7 @@ describe('generateSelectQuery', () => {
         __pk_posts: users.id,
         name: users.name,
       }),
+      { kind: 'main' },
     );
   });
 
@@ -1290,6 +1306,7 @@ describe('generateSelectQuery', () => {
         __fk: postsTable.authorId,
         title: postsTable.title,
       }),
+      { kind: 'relation' },
     );
   });
 

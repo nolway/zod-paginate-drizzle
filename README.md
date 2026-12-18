@@ -14,6 +14,9 @@ This library is **not standalone** — it requires [`zod-paginate`](https://gith
 - Includes reusable operator sets for PG and MySQL
 - **Relations**: fetch related data (one-to-many) as separate queries and assemble them into parent rows
 - **Base conditions**: declare `where` conditions (soft-delete, tenant scoping…) that are always ANDed with client filters, cursor, count and relation scoping
+- **Query-aware `buildQuery`**: knows whether it builds the main, count or relation query, plus `count: { distinct }` and a base `orderBy`
+- **Forced columns** (`extraSelect`) always selected whatever the client selection, and **filter-only fields** (`filterFields`) for virtual filters (`EXISTS`, computed flags…)
+- **Lean relations**: a relation is only queried when the client selects one of its fields, and never when the page has no parent row
 - **Type-safe pagination metadata**: return type is narrowed to `LimitOffsetPaginationResponseMeta` or `CursorPaginationResponseMeta` based on the parsed pagination type
 
 ## Installation
@@ -242,6 +245,12 @@ Move the condition from `buildQuery` to `where`, on the main config or on the re
 
 This applies to every `buildQuery`: `generatePaginationQuery`, `generateSelectQuery`, `applyDrizzlePaginationOnQuery` and relations. `.where(undefined)` (optional condition not set) is accepted. Detection relies on Drizzle's select builder metadata (pg / mysql / sqlite); joins and other builder methods in `buildQuery` are unaffected.
 
+## Migrating from 7.x
+
+- **Unselected relations are no longer queried.** In 7.x a relation ran even when the client selected none of its fields, and every row got `posts: [{}, …]` (child rows holding only the internal foreign key). Its key is now left out of the rows, and relation keys are typed as optional (`row.posts?.length`). Declare `extraSelect` on a relation that must always be loaded.
+- **No relation query when the page is empty.** In 7.x an empty page (or only null parent keys) sent the relation query **without** the parent scope, reading the whole child table. It is now skipped.
+- `buildQuery` receives a second `context` argument; existing one-argument callbacks keep working.
+
 ## Working with joins
 
 The `buildQuery` callback receives the generated select shape, so you build
@@ -266,6 +275,116 @@ const query = generatePaginationQuery(parsed, {
 
 const { data } = await query.execute();
 ```
+
+## Advanced query building
+
+### Main, count and relation queries (`buildQuery` context)
+
+Every `buildQuery` receives a second argument telling which query it builds:
+
+| `context.kind` | When |
+|---|---|
+| `'main'` | Main query (every function) |
+| `'count'` | `COUNT` query of a `LIMIT_OFFSET` pagination (`generatePaginationQuery`), select shape `{ count }` |
+| `'relation'` | Relation query (`defineRelation`) |
+
+Use it to leave out of the count what it does not need (`GROUP BY`, `ORDER BY` rejected by MySQL `ONLY_FULL_GROUP_BY`, joins that only feed columns), instead of guessing the query from the select shape:
+
+```ts
+generatePaginationQuery(parsed, {
+  dialect: 'mysql',
+  fields,
+  count: { distinct: videos.id }, // count(distinct videos.id) instead of count(*)
+  buildQuery: (select, { kind }) => {
+    const query = db.select(select).from(videos).innerJoin(playlists, joinOn).$dynamic();
+    return kind === 'count' ? query : query.groupBy(videos.id);
+  },
+});
+```
+
+`count: { distinct: column }` turns the count into `count(distinct column)`, for queries whose joins repeat a row.
+
+### Base order (`orderBy`)
+
+`orderBy` is appended **after** the client sort on the main query: it is the default order when the client sends no `sortBy`, and a tiebreaker otherwise. It is not applied to the count query. Available on `generatePaginationQuery`, `applyDrizzlePaginationOnQuery` and `generateSelectQuery`.
+
+```ts
+generatePaginationQuery(parsed, {
+  dialect: 'pg',
+  fields,
+  orderBy: [asc(users.id)], // stable pagination
+  buildQuery: (select) => db.select(select).from(users),
+});
+```
+
+> [!NOTE]
+> Like `.where()`, Drizzle's `.orderBy()` replaces the previous one: an `.orderBy()` inside `buildQuery` is dropped as soon as the client sorts. Prefer the `orderBy` option.
+
+### Forced columns (`extraSelect`)
+
+`extraSelect` columns are selected on every main query, whatever the client selection, and kept in the rows (typed as always present). Use it for the columns you need to map or post-process the rows, instead of mutating the select shape inside `buildQuery`:
+
+```ts
+const { data } = await generatePaginationQuery(parsed, {
+  dialect: 'pg',
+  fields: { name: users.name },
+  extraSelect: { id: users.id, tenantId: users.tenantId },
+  buildQuery: (select) => db.select(select).from(users),
+}).execute();
+// data[0].id and data[0].tenantId are always there
+```
+
+A key already produced by the client selection is accepted when it maps to the same column; a different column under the same key throws.
+
+`extraSelect` is also available on `generateSelectQuery` and on relations (`defineRelation({ extraSelect })`). A relation with `extraSelect` is always queried, even when the client selects none of its fields.
+
+### Filter-only fields (`filterFields`)
+
+`filterFields` declares fields usable in client filters but never selected nor sorted. They are checked before `fields`. A value is either:
+
+- a column / SQL expression, converted with the regular operators;
+- a resolver `(condition, { operators }) => SQL | undefined` that builds the condition itself. The library applies `condition.not` on the returned expression; returning `undefined` drops the filter.
+
+```ts
+generatePaginationQuery(parsed, {
+  dialect: 'mysql',
+  fields: { id: comments.id, text: comments.text },
+  filterFields: {
+    // `filter.reportCount=$gt:0` without exposing the column in `select`
+    reportCount: comments.reportCount,
+    // virtual flag: `filter.isDeleted=$eq:1`
+    isDeleted: ({ op, value }) =>
+      op === '$eq' ? (value ? isNotNull(comments.deletedAt) : isNull(comments.deletedAt)) : undefined,
+    // restricts the parents, not the relation rows: `filter.replies.author=$eq:42`
+    'replies.author': ({ op, value }) =>
+      op === '$eq'
+        ? exists(
+            db.select({ one: sql`1` }).from(replies)
+              .where(and(eq(replies.parentId, comments.id), eq(replies.authorId, Number(value)))),
+          )
+        : undefined,
+  },
+  buildQuery: (select) => db.select(select).from(comments),
+  relations: [repliesRelation],
+});
+```
+
+A relation-prefixed key (`'replies.author'`) applies to the **main** query and is not routed to the relation query: regular relation filters (`replies.text`) only narrow the child rows, never the parents.
+
+### Final condition (`finalWhere`)
+
+`generatePaginationQuery` and `applyDrizzlePaginationOnQuery` return `finalWhere`: base `where` AND client filters AND cursor condition, i.e. the exact WHERE of the main and count queries. Reuse it for extra counts (facets, badges…) that must match the listed rows:
+
+```ts
+const query = generatePaginationQuery(parsed, config);
+const [page, [{ pending }]] = await Promise.all([
+  query.execute(),
+  db.select({ pending: count() }).from(comments)
+    .where(and(query.finalWhere, eq(comments.status, 'PENDING'))),
+]);
+```
+
+`clauses.where` keeps reflecting the parsed pagination only.
 
 ## API
 
@@ -294,9 +413,13 @@ const { pagination } = await query.execute();
 | Option | Type | Description |
 |---|---|---|
 | `dialect` | `'pg' \| 'mysql'` | Database dialect |
-| `buildQuery` | `(selectShape) => query` | Receives the generated select shape, returns a Drizzle query builder. Must not call `.where()` (throws), use `where` |
+| `buildQuery` | `(selectShape, context) => query` | Receives the generated select shape and `{ kind: 'main' \| 'count' }`, returns a Drizzle query builder. Must not call `.where()` (throws), use `where` |
 | `fields` | `Record<string, Column>` | Map from allowed field paths to Drizzle columns |
 | `where` | `SQL` (optional) | Base condition ANDed with client filters / cursor on the main and count queries (see [Base conditions](#base-conditions-where)) |
+| `orderBy` | `SQL[]` (optional) | Base order appended after the client sort, main query only (see [Base order](#base-order-orderby)) |
+| `extraSelect` | `Record<string, Column>` (optional) | Columns always selected and kept in the rows (see [Forced columns](#forced-columns-extraselect)) |
+| `filterFields` | `Record<string, Column \| resolver>` (optional) | Filter-only fields (see [Filter-only fields](#filter-only-fields-filterfields)) |
+| `count` | `{ distinct: Column }` (optional) | Count `distinct` values instead of `count(*)` |
 | `relations` | `DrizzleRelation[]` (optional) | Array of relations created with `defineRelation()` |
 | `strictFieldMapping` | `boolean` (default `true`) | Throw when a requested field has no mapping |
 | `selectAlias` | `(fieldPath: string) => string` | Custom alias generator (default: `a.b` → `a_b`) |
@@ -307,8 +430,9 @@ const { pagination } = await query.execute();
 | Property | Type | Description |
 |---|---|---|
 | `query` | `DrizzleDynamicQuery` | The main Drizzle query (awaitable) with all clauses applied |
-| `clauses` | `DrizzlePaginationClauses` | Generated clauses (`select`, `where`, `orderBy`, `limit`, `offset`) |
-| `relationQueries` | `DrizzleRelationQuery[]` | Prepared relation queries (for manual execution) |
+| `clauses` | `DrizzlePaginationClauses` | Generated clauses (`select`, `where`, `orderBy`, `limit`, `offset`), derived from the parsed pagination only |
+| `finalWhere` | `SQL \| undefined` | Final WHERE of the main and count queries (see [Final condition](#final-condition-finalwhere)) |
+| `relationQueries` | `DrizzleRelationQuery[]` | Prepared queries of the selected relations (for manual execution) |
 | `assemble` | `(mainRows, relationResults) => rows` | Manual row assembler |
 | `execute` | `() => Promise<{ data, pagination }>` | Runs everything and returns assembled data + pagination metadata |
 
@@ -322,9 +446,11 @@ When `parsed.responseType` is `'one'`, the query is automatically limited to 1 r
 
 | Option | Type | Description |
 |---|---|---|
-| `buildQuery` | `(selectShape) => query` | Receives the generated select shape, returns a Drizzle query builder. Must not call `.where()` (throws), use `where` |
+| `buildQuery` | `(selectShape, context) => query` | Receives the generated select shape and `{ kind: 'main' }`, returns a Drizzle query builder. Must not call `.where()` (throws), use `where` |
 | `fields` | `Record<string, Column>` | Map from allowed field paths to Drizzle columns |
 | `where` | `SQL` (optional) | Base condition applied to the main query (see [Base conditions](#base-conditions-where)) |
+| `orderBy` | `SQL[]` (optional) | Order of the main query |
+| `extraSelect` | `Record<string, Column>` (optional) | Columns always selected and kept in the rows |
 | `relations` | `DrizzleRelation[]` (optional) | Array of relations created with `defineRelation()` |
 | `strictFieldMapping` | `boolean` (default `true`) | Throw when a requested field has no mapping |
 | `selectAlias` | `(fieldPath: string) => string` | Custom alias generator (default: `a.b` → `a_b`) |
@@ -358,6 +484,13 @@ const postsRelation = defineRelation({
 ```
 
 The optional `where` is ANDed with the relation-prefixed client filters (e.g. `posts.title`) and with the parent scope (`foreignKey IN (…)`) added by `execute()`. See [Base conditions](#base-conditions-where).
+
+A relation is only queried when it is needed:
+
+- the client selects at least one of its fields (e.g. `posts.title`), or the relation declares `extraSelect` columns. Otherwise no query is sent and its key is **left out** of the rows (relation keys are typed as optional, like the main fields);
+- the page has at least one parent row with a non-null parent key. Otherwise the relation gets an empty result without querying the database.
+
+`buildQuery` receives `{ kind: 'relation' }` as second argument.
 
 #### One-to-one relations (`mode: 'one'`)
 
